@@ -581,6 +581,9 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int64
 		release := make(chan struct{})
+		// Released last, and also when an assertion fails, so the bubble
+		// can exit and the failure is reported.
+		defer close(release)
 		logger := &healthTestLogger{}
 		app := New(Config{Logger: logger})
 		app.health.cacheTTL = 0
@@ -593,7 +596,7 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		before := runtime.NumGoroutine()
+		before := healthGoroutines()
 		for range 50 {
 			if report := app.evaluateHealth(t.Context()); report.Healthy {
 				t.Fatalf("stuck check report = %+v, want unhealthy", report)
@@ -602,15 +605,15 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("stuck check started %d times, want 1", got)
 		}
-		if left := runtime.NumGoroutine() - before; left > 1 {
-			t.Fatalf("goroutines left behind by 50 probes = %d, want at most 1", left)
+		synctest.Wait() // let each evaluation's collector exit
+		if left := healthGoroutines() - before; left > 1 {
+			t.Fatalf("health goroutines left behind by 50 probes = %d, want at most 1", left)
 		}
 		entries := logger.snapshot()
 		if len(entries) != 1 {
 			t.Fatalf("log entries = %+v, want one transition", entries)
 		}
 		assertHealthLog(t, entries, 0, "warn", "service became unhealthy", context.DeadlineExceeded.Error())
-		close(release)
 	})
 }
 
@@ -689,6 +692,28 @@ func drainHealth(t *testing.T, app *App) {
 	if err := app.health.wait(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// healthGoroutines counts the goroutines running health evaluation code. It
+// reads stacks, so unrelated goroutines, such as the runtime's finalizer
+// goroutine, never count, as they would with runtime.NumGoroutine.
+func healthGoroutines() int {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(stack, "(*healthEvaluator)") {
+			count++
+		}
+	}
+	return count
 }
 
 // settleHealth waits for every health goroutine of app, so a test can change
