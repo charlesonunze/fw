@@ -85,9 +85,10 @@ func DependsOn[T any]() RegistrationOption {
 // when its health changes. An unhealthy optional service degrades application
 // health without making the application unready.
 //
-// Optional checks run after required checks and share at most one second, capped
-// at half the remaining health-check deadline. Checks must honor cancellation.
-// Checks that time out or cannot start before that deadline are reported unhealthy.
+// Optional checks run alongside required checks with a one-second deadline. A
+// caller waits for them no longer than half of its own remaining deadline, so a
+// slow optional check leaves time to deliver the response. Checks must honor
+// cancellation, and checks that time out are reported unhealthy.
 //
 // OptionalReadiness only affects health aggregation. Registration, startup,
 // Runner failures, shutdown, and dependency resolution remain required.

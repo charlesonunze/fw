@@ -34,6 +34,16 @@ func newPanicError(value any) *PanicError {
 	return &PanicError{Value: value, Stack: debug.Stack()}
 }
 
+// callSafely calls fn and returns a *PanicError if fn panics.
+func callSafely(fn func() error) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = newPanicError(recovered)
+		}
+	}()
+	return fn()
+}
+
 // call runs one hook of an application component. A panic is logged with its
 // stack and returned as a *PanicError, so callers handle it like any error
 // returned by the hook. kind is the log key for the component: module,

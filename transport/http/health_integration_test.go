@@ -108,18 +108,6 @@ func TestReadinessIsolationAcrossTransports(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			slowCache.Store(tt.slowCache)
 			failedPostgres.Store(tt.failedPostgres)
-			response, err := client.Get("http://" + httpTransport.Addr().String() + "/health/ready")
-			if err != nil {
-				t.Fatalf("readiness request: %v", err)
-			}
-			defer response.Body.Close()
-			if response.StatusCode != tt.httpStatus {
-				t.Fatalf("HTTP status = %d, want %d", response.StatusCode, tt.httpStatus)
-			}
-			var body readinessResponse
-			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
-				t.Fatal(err)
-			}
 			wantCache, wantPostgres := "ok", "ok"
 			if tt.slowCache {
 				wantCache = "error"
@@ -127,8 +115,22 @@ func TestReadinessIsolationAcrossTransports(t *testing.T) {
 			if tt.failedPostgres {
 				wantPostgres = "error"
 			}
-			if body.Services["cache"].Status != wantCache || body.Services["postgres"].Status != wantPostgres {
-				t.Fatalf("HTTP health services = %+v", body.Services)
+
+			// Readiness results are reused for up to a second, so poll until the
+			// new dependency state shows.
+			url := "http://" + httpTransport.Addr().String() + "/health/ready"
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				status, body := getReadiness(t, client, url)
+				if status == tt.httpStatus &&
+					body.Services["cache"].Status == wantCache && body.Services["postgres"].Status == wantPostgres {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("HTTP readiness = %d %+v, want %d with cache %s and postgres %s",
+						status, body.Services, tt.httpStatus, wantCache, wantPostgres)
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -142,4 +144,18 @@ func TestReadinessIsolationAcrossTransports(t *testing.T) {
 			}
 		})
 	}
+}
+
+func getReadiness(t *testing.T, client *http.Client, url string) (int, readinessResponse) {
+	t.Helper()
+	response, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("readiness request: %v", err)
+	}
+	defer response.Body.Close()
+	var body readinessResponse
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, body
 }

@@ -254,6 +254,7 @@ func (a *App) waitForShutdown(parent context.Context, failures <-chan error) shu
 func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transports []Transport) error {
 	a.transition(appStateStopping)
 	a.ready.Store(false)
+	a.health.close()
 	a.cancelRuntime(trigger.cause)
 
 	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
@@ -266,6 +267,9 @@ func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transpo
 	if err := a.stopTransports(workCtx, transports); err != nil {
 		return a.abortShutdown(errors.Join(startupErr, err))
 	}
+	if err := a.health.wait(workCtx); err != nil {
+		return a.abortShutdown(errors.Join(startupErr, err))
+	}
 	if err := a.stopModules(workCtx, nil); err != nil {
 		return a.abortShutdown(errors.Join(startupErr, err))
 	}
@@ -275,6 +279,7 @@ func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transpo
 func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, components *componentGroup) error {
 	a.transition(appStateStopping)
 	a.ready.Store(false)
+	a.health.close()
 	components.stopping.Store(true)
 
 	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
@@ -284,9 +289,13 @@ func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, c
 
 	a.cancelRuntime(trigger.cause)
 	// Stop consumers completely before stopping any of their dependencies.
+	// Health checks call into modules and services, so they finish first too.
 	err := a.stopTransports(workCtx, transports)
 	if err == nil {
 		err = waitForComponents(workCtx, components.transportsDone, "transports")
+	}
+	if err == nil {
+		err = a.health.wait(workCtx)
 	}
 	if err == nil {
 		err = a.stopModules(workCtx, components.moduleDone)
