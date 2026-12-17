@@ -27,9 +27,10 @@ func (testLogger) Warn(string, ...any)     {}
 func (l testLogger) With(...any) fw.Logger { return l }
 
 type testRouter struct {
-	mu       sync.RWMutex
-	routes   map[string]http.HandlerFunc
-	fallback http.Handler
+	mu               sync.RWMutex
+	routes           map[string]http.HandlerFunc
+	fallback         http.Handler
+	healthRegistered bool
 }
 
 func newTestRouter() *testRouter {
@@ -62,9 +63,20 @@ func (r *testRouter) Get(path string, handler http.HandlerFunc) { r.add(http.Met
 func (r *testRouter) RegisterModules(modules []fw.Module) error {
 	return RegisterModules(modules, r)
 }
-func (r *testRouter) RegisterHealth(live, ready http.HandlerFunc) {
-	r.Get("/health/live", live)
-	r.Get("/health/ready", ready)
+func (r *testRouter) RegisterHealth(http.HandlerFunc, http.HandlerFunc) {
+	r.mu.Lock()
+	r.healthRegistered = true
+	r.mu.Unlock()
+}
+
+// checkingRouter is a testRouter that implements RouteChecker.
+type checkingRouter struct{ *testRouter }
+
+func (r checkingRouter) HasRoute(method, pattern string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.routes[method+" "+pattern]
+	return ok
 }
 
 type testModule struct {
@@ -100,6 +112,9 @@ func TestPrepareUsesDefaultsAndRegistersHTTPModules(t *testing.T) {
 
 	if module.registrations != 1 {
 		t.Fatalf("route registrations = %d, want 1", module.registrations)
+	}
+	if router.healthRegistered {
+		t.Fatal("Prepare called the deprecated Adapter.RegisterHealth")
 	}
 	if transport.Name() != defaultName {
 		t.Fatalf("Name() = %q, want %q", transport.Name(), defaultName)
@@ -266,7 +281,7 @@ func TestMiddlewareOrderAndShortCircuit(t *testing.T) {
 
 func TestHealthEndpointsExposeOnlySanitizedStatus(t *testing.T) {
 	router := newTestRouter()
-	transport := New(router, Config{Addr: "127.0.0.1:0"})
+	transport := New(router, Config{Addr: "127.0.0.1:0", Health: HealthConfig{ShowDetails: true}})
 	deps := testDeps()
 	deps.Health = func(context.Context) fw.HealthReport {
 		return fw.HealthReport{
@@ -322,7 +337,7 @@ func TestReadinessEndpointReportsOptionalFailureAsDegraded(t *testing.T) {
 			Modules:  map[string]bool{"todo": true},
 			Services: map[string]bool{"cache": false},
 		}
-	})
+	}, true)
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/health/ready", nil)
 	if err != nil {
 		t.Fatalf("NewRequestWithContext() error = %v", err)
@@ -772,5 +787,167 @@ func TestReadTimeoutDoesNotCancelLongHandlers(t *testing.T) {
 		if response.StatusCode != http.StatusOK || string(body) != "ok" {
 			t.Fatalf("%s /slow = %d %q, want 200 ok after the read timeout", method, response.StatusCode, body)
 		}
+	}
+}
+
+// prepareHandler prepares transport and returns its whole handler chain.
+func prepareHandler(t *testing.T, transport *Transport, deps fw.TransportDeps) http.Handler {
+	t.Helper()
+	if err := transport.Prepare(context.Background(), deps); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Stop(context.Background()) })
+	return transport.server.Handler
+}
+
+func serveRequest(handler http.Handler, method, path string) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(method, path, nil))
+	return recorder
+}
+
+func TestHealthEndpointsBypassMiddleware(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/todos", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	rejectAll := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+	}
+	handler := prepareHandler(t, New(router, Config{Addr: "127.0.0.1:0", Middleware: []Middleware{rejectAll}}), testDeps())
+
+	for path, want := range map[string]int{
+		"/health/live":  http.StatusOK,
+		"/health/ready": http.StatusOK,
+		"/todos":        http.StatusUnauthorized,
+	} {
+		if got := serveRequest(handler, http.MethodGet, path).Code; got != want {
+			t.Errorf("GET %s = %d, want %d", path, got, want)
+		}
+	}
+}
+
+func TestHealthEndpointsUseConfiguredPaths(t *testing.T) {
+	transport := New(newTestRouter(), Config{
+		Addr:   "127.0.0.1:0",
+		Health: HealthConfig{LivePath: "/livez", ReadyPath: "/readyz"},
+	})
+	handler := prepareHandler(t, transport, testDeps())
+
+	for path, want := range map[string]int{
+		"/livez":        http.StatusOK,
+		"/readyz":       http.StatusOK,
+		"/health/live":  http.StatusNotFound,
+		"/health/ready": http.StatusNotFound,
+	} {
+		if got := serveRequest(handler, http.MethodGet, path).Code; got != want {
+			t.Errorf("GET %s = %d, want %d", path, got, want)
+		}
+	}
+}
+
+func TestPrepareRejectsInvalidHealthPaths(t *testing.T) {
+	tests := []struct {
+		name   string
+		health HealthConfig
+		want   string
+	}{
+		{name: "relative live path", health: HealthConfig{LivePath: "livez"}, want: `LivePath "livez" must start with "/"`},
+		{name: "relative ready path", health: HealthConfig{ReadyPath: "readyz"}, want: `ReadyPath "readyz" must start with "/"`},
+		{name: "same paths", health: HealthConfig{LivePath: "/health", ReadyPath: "/health"}, want: "must differ"},
+		{name: "ready path on the default live path", health: HealthConfig{ReadyPath: "/health/live"}, want: "must differ"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := New(newTestRouter(), Config{Addr: "127.0.0.1:0", Health: tt.health})
+			err := transport.Prepare(context.Background(), testDeps())
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Prepare() error = %v, want it to contain %q", err, tt.want)
+			}
+			if transport.Addr() != nil {
+				t.Fatal("invalid health config bound a listener")
+			}
+		})
+	}
+}
+
+func TestReadinessBodyHidesDetailsByDefault(t *testing.T) {
+	tests := []struct {
+		name       string
+		report     fw.HealthReport
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "ready", report: fw.HealthReport{Healthy: true}, wantStatus: http.StatusOK, wantBody: `{"status":"ok"}`},
+		{name: "degraded", report: fw.HealthReport{Healthy: true, Degraded: true}, wantStatus: http.StatusOK, wantBody: `{"status":"degraded"}`},
+		{name: "unready", report: fw.HealthReport{}, wantStatus: http.StatusServiceUnavailable, wantBody: `{"status":"degraded"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.report.Modules = map[string]bool{"user": tt.report.Healthy}
+			tt.report.Services = map[string]bool{"postgres": !tt.report.Degraded}
+			deps := testDeps()
+			deps.Health = func(context.Context) fw.HealthReport { return tt.report }
+			handler := prepareHandler(t, New(newTestRouter(), Config{Addr: "127.0.0.1:0"}), deps)
+
+			response := serveRequest(handler, http.MethodGet, "/health/ready")
+			if response.Code != tt.wantStatus || strings.TrimSpace(response.Body.String()) != tt.wantBody {
+				t.Fatalf("readiness = %d %s, want %d %s", response.Code, response.Body, tt.wantStatus, tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestHealthEndpointsAnswerOnlyGETAndHEAD(t *testing.T) {
+	transport := New(newTestRouter(), Config{Addr: "127.0.0.1:0"})
+	baseURL := serve(t, transport, testDeps())
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	for _, path := range []string{"/health/live", "/health/ready"} {
+		response, err := client.Post(baseURL+path, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("POST %s error = %v", path, err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusMethodNotAllowed || response.Header.Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST %s = %d with Allow %q, want 405 with Allow \"GET, HEAD\"", path, response.StatusCode, response.Header.Get("Allow"))
+		}
+
+		response, err = client.Head(baseURL + path)
+		if err != nil {
+			t.Fatalf("HEAD %s error = %v", path, err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("HEAD %s = %d %q, want 200 application/json", path, response.StatusCode, response.Header.Get("Content-Type"))
+		}
+	}
+}
+
+func TestPrepareRejectsRoutesShadowedByHealthEndpoints(t *testing.T) {
+	router := checkingRouter{newTestRouter()}
+	router.add(http.MethodPost, "/health/ready", func(http.ResponseWriter, *http.Request) {})
+	transport := New(router, Config{Addr: "127.0.0.1:0"})
+
+	err := transport.Prepare(context.Background(), testDeps())
+	want := "http route POST /health/ready conflicts with the readiness endpoint; move the route or set fwhttp.Config.Health.ReadyPath"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Prepare() error = %v, want %q", err, want)
+	}
+	if transport.Addr() != nil {
+		t.Fatal("conflicting routes left the listener bound")
+	}
+
+	moved := New(router, Config{Addr: "127.0.0.1:0", Health: HealthConfig{ReadyPath: "/readyz"}})
+	prepareHandler(t, moved, testDeps())
+}
+
+func TestHealthEndpointsShadowRoutesOfAdaptersWithoutRouteChecker(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/health/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	handler := prepareHandler(t, New(router, Config{Addr: "127.0.0.1:0"}), testDeps())
+
+	if got := serveRequest(handler, http.MethodGet, "/health/live").Code; got != http.StatusOK {
+		t.Fatalf("GET /health/live = %d, want the liveness endpoint's 200", got)
 	}
 }

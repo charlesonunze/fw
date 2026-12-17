@@ -2,7 +2,6 @@ package fwhttp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -47,6 +46,8 @@ type Config struct {
 	Addr       string
 	Server     *http.Server
 	Middleware []Middleware
+	// Health configures the liveness and readiness endpoints.
+	Health HealthConfig
 	// MaxBodyBytes limits request bodies. Zero means 4 MiB and a negative
 	// value means no limit. A request that declares a larger Content-Length
 	// gets 413 before any handler runs; reading past the limit fails with
@@ -105,8 +106,8 @@ func (t *Transport) Addr() net.Addr {
 	return t.address
 }
 
-// Prepare registers module and health routes, builds the middleware chain, and
-// binds the listener before any application runner starts.
+// Prepare registers module routes, builds the handler chain, and binds the
+// listener before any application runner starts.
 func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -119,6 +120,10 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	}
 	if deps.Logger == nil {
 		return errors.New("http transport requires a logger")
+	}
+	health := t.config.Health.withDefaults()
+	if err := health.validate(); err != nil {
+		return err
 	}
 
 	t.mu.Lock()
@@ -142,6 +147,7 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 		maxBodyBytes = defaultMaxBodyBytes
 	}
 	handler = limitBody(maxBodyBytes, handler)
+	handler = serveHealth(health, deps.Health, handler)
 	handler = recoverPanics(t.Name(), deps.Logger, handler)
 
 	addr := t.config.Addr
@@ -162,7 +168,9 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	if err := t.adapter.RegisterModules(deps.Modules); err != nil {
 		return fmt.Errorf("register http modules: %w", err)
 	}
-	t.adapter.RegisterHealth(livenessHandler(), readinessHandler(deps.Health))
+	if err := checkHealthRoutes(t.adapter, health); err != nil {
+		return err
+	}
 
 	server := t.config.Server
 	if server == nil {
@@ -264,57 +272,6 @@ func closeListener(listener net.Listener, name string) error {
 		return fmt.Errorf("close %s listener: %w", name, err)
 	}
 	return nil
-}
-
-func livenessHandler() http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	}
-}
-
-type componentHealthStatus struct {
-	Status string `json:"status"`
-}
-
-type readinessResponse struct {
-	Status   string                           `json:"status"`
-	Modules  map[string]componentHealthStatus `json:"modules"`
-	Services map[string]componentHealthStatus `json:"services"`
-}
-
-func readinessHandler(health func(context.Context) fw.HealthReport) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		report := health(r.Context())
-		response := readinessResponse{
-			Status:   "ok",
-			Modules:  make(map[string]componentHealthStatus, len(report.Modules)),
-			Services: make(map[string]componentHealthStatus, len(report.Services)),
-		}
-		if !report.Healthy || report.Degraded {
-			response.Status = "degraded"
-		}
-		for module, healthy := range report.Modules {
-			status := "error"
-			if healthy {
-				status = "ok"
-			}
-			response.Modules[module] = componentHealthStatus{Status: status}
-		}
-		for service, healthy := range report.Services {
-			status := "error"
-			if healthy {
-				status = "ok"
-			}
-			response.Services[service] = componentHealthStatus{Status: status}
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if !report.Healthy {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-		_ = json.NewEncoder(w).Encode(response)
-	}
 }
 
 var _ fw.Transport = (*Transport)(nil)

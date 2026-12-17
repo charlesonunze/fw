@@ -26,7 +26,7 @@ func (s *healthProbeService) Health(ctx context.Context) error { return s.check(
 func (*healthProbeService) Close() error                       { return nil }
 
 func TestReadinessIsolationAcrossTransports(t *testing.T) {
-	httpTransport := New(newTestRouter(), Config{Addr: "127.0.0.1:0"})
+	httpTransport := New(newTestRouter(), Config{Addr: "127.0.0.1:0", Health: HealthConfig{ShowDetails: true}})
 	grpcTransport := fwgrpc.New(fwgrpc.Config{Addr: "127.0.0.1:0"})
 	app := fw.New(fw.Config{
 		Logger:     testLogger{},
