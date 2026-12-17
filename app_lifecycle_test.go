@@ -3,9 +3,13 @@ package fw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type lifecycleService struct {
@@ -239,4 +243,119 @@ func (*recordingTransport) Run(context.Context) error { return nil }
 func (t *recordingTransport) Stop(context.Context) error {
 	*t.events = append(*t.events, "stop transport "+t.name)
 	return nil
+}
+
+// startRunningApp starts app and waits until it is running. The returned stop
+// function cancels the app and returns Start's result.
+func startRunningApp(t *testing.T, app *App) (stop func() error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- app.Start(ctx) }()
+	waitForAppState(t, app, appStateRunning)
+	return func() error {
+		cancel()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return after cancellation")
+			return nil
+		}
+	}
+}
+
+func TestRegisterServiceAfterStartFails(t *testing.T) {
+	events := &eventRecorder{}
+	app := New(Config{Logger: discardLogger{}})
+	app.RegisterModules(&hookModule{name: "todo", events: events})
+	stop := startRunningApp(t, app)
+
+	late := &hookService{name: "late", events: events}
+	if err := app.RegisterService(late); err == nil || !strings.Contains(err.Error(), "register services before Start") {
+		t.Fatalf("RegisterService() after Start error = %v, want a rejection", err)
+	}
+	if report := app.evaluateHealth(t.Context()); len(report.Services) != 0 {
+		t.Fatalf("readiness services = %v, want the rejected service left out", report.Services)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if slices.Contains(events.snapshot(), "close service late") {
+		t.Fatal("rejected service was closed")
+	}
+	if err := app.RegisterService(late); err == nil {
+		t.Fatal("RegisterService() after shutdown error = nil, want a rejection")
+	}
+}
+
+func TestRegisterModulesAfterStartPanics(t *testing.T) {
+	app := New(Config{Logger: discardLogger{}})
+	stop := startRunningApp(t, app)
+	defer func() {
+		if err := stop(); err != nil {
+			t.Errorf("Start() error = %v", err)
+		}
+	}()
+
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		app.RegisterModules(&hookModule{name: "late", events: &eventRecorder{}})
+		return nil
+	}()
+	if message, _ := recovered.(string); !strings.Contains(message, "RegisterModules called after Start") {
+		t.Fatalf("RegisterModules() after Start recovered %v, want a panic naming the misuse", recovered)
+	}
+	if report := app.evaluateHealth(t.Context()); len(report.Modules) != 0 {
+		t.Fatalf("readiness modules = %v, want the rejected module left out", report.Modules)
+	}
+}
+
+// Late registration used to race with readiness evaluation (audit probe C).
+func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
+	app := New(Config{Logger: discardLogger{}})
+	app.RegisterModules(&hookModule{name: "todo", events: &eventRecorder{}})
+	stop := startRunningApp(t, app)
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			for range 20 {
+				app.evaluateHealth(t.Context())
+			}
+		})
+		wg.Go(func() {
+			name := fmt.Sprintf("late-%d", i)
+			for range 20 {
+				_ = app.RegisterService(&hookService{name: name, events: &eventRecorder{}})
+				func() {
+					defer func() { _ = recover() }()
+					app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
+				}()
+			}
+		})
+	}
+	wg.Wait()
+	if err := stop(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+}
+
+func TestRegistrationBeforeStartIsSafeForConcurrentUse(t *testing.T) {
+	app := New(Config{Logger: discardLogger{}})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			name := fmt.Sprintf("component-%d", i)
+			if err := app.RegisterService(&hookService{name: name, events: &eventRecorder{}}); err != nil {
+				t.Errorf("RegisterService(%s) error = %v", name, err)
+			}
+			app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
+		})
+	}
+	wg.Wait()
+	report := app.evaluateHealth(t.Context())
+	if len(report.Modules) != 8 || len(report.Services) != 8 {
+		t.Fatalf("readiness = %d modules and %d services, want 8 of each", len(report.Modules), len(report.Services))
+	}
 }
