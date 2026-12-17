@@ -1,0 +1,64 @@
+package fwgrpc
+
+import (
+	"context"
+	"runtime/debug"
+
+	"github.com/charlesonunze/fw"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// defaultMaxConcurrentStreams bounds the streams one client connection can
+// keep open at once. grpc-go's own default is unlimited.
+const defaultMaxConcurrentStreams = 1000
+
+// defaultServerOptions are applied when the transport builds the server,
+// ahead of Config.ServerOptions so those can override the limits. The
+// interceptors are chained, so they never conflict with interceptors the
+// caller installs.
+func defaultServerOptions(transport string, logger fw.Logger) []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(unaryRecovery(transport, logger)),
+		grpc.ChainStreamInterceptor(streamRecovery(transport, logger)),
+		grpc.MaxConcurrentStreams(defaultMaxConcurrentStreams),
+	}
+}
+
+func unaryRecovery(transport string, logger fw.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (response any, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = recoveredPanic(transport, logger, info.FullMethod, recovered)
+			}
+		}()
+		return handler(ctx, request)
+	}
+}
+
+func streamRecovery(transport string, logger fw.Logger) grpc.StreamServerInterceptor {
+	return func(server any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = recoveredPanic(transport, logger, info.FullMethod, recovered)
+			}
+		}()
+		return handler(server, stream)
+	}
+}
+
+// recoveredPanic logs a panic recovered from an RPC handler and returns the
+// status sent to the client, which never includes the panic value. It must be
+// called from the deferred function that recovered the panic, so the stack
+// still includes the panicking frames.
+func recoveredPanic(transport string, logger fw.Logger, method string, recovered any) error {
+	panicErr := &fw.PanicError{Value: recovered, Stack: debug.Stack()}
+	logger.Error("recovered panic",
+		"transport", transport,
+		"method", method,
+		"error", panicErr,
+		"stack", string(panicErr.Stack),
+	)
+	return status.Error(codes.Internal, "internal error")
+}

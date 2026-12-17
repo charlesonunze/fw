@@ -2,7 +2,10 @@ package fwgrpc
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -338,4 +341,228 @@ func waitForSignal(t *testing.T, signal <-chan struct{}, name string) {
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for %s", name)
 	}
+}
+
+type logEntry struct {
+	msg  string
+	args map[string]any
+}
+
+type recordingLogger struct {
+	testLogger
+	mu      sync.Mutex
+	entries []logEntry
+}
+
+func (l *recordingLogger) Error(msg string, args ...any) {
+	attrs := make(map[string]any, len(args)/2)
+	for i := 0; i+1 < len(args); i += 2 {
+		if key, ok := args[i].(string); ok {
+			attrs[key] = args[i+1]
+		}
+	}
+	l.mu.Lock()
+	l.entries = append(l.entries, logEntry{msg: msg, args: attrs})
+	l.mu.Unlock()
+}
+
+func (l *recordingLogger) With(...any) fw.Logger { return l }
+
+func (l *recordingLogger) snapshot() []logEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]logEntry(nil), l.entries...)
+}
+
+// panickingHealthServer stands in for an application service whose handlers
+// panic. List still works, to show that the server keeps serving.
+type panickingHealthServer struct {
+	grpc_health_v1.UnimplementedHealthServer
+}
+
+func (panickingHealthServer) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	panic("boom in unary handler")
+}
+
+func (panickingHealthServer) Watch(*grpc_health_v1.HealthCheckRequest, grpc.ServerStreamingServer[grpc_health_v1.HealthCheckResponse]) error {
+	panic("boom in stream handler")
+}
+
+func (panickingHealthServer) List(context.Context, *grpc_health_v1.HealthListRequest) (*grpc_health_v1.HealthListResponse, error) {
+	return &grpc_health_v1.HealthListResponse{}, nil
+}
+
+type panickingModule struct{ testModule }
+
+func (*panickingModule) RegisterGRPC(server *grpc.Server) {
+	grpc_health_v1.RegisterHealthServer(server, panickingHealthServer{})
+}
+
+// serveTransport prepares and runs transport, and stops it when the test ends.
+func serveTransport(t *testing.T, transport *Transport, deps fw.TransportDeps) *grpc.ClientConn {
+	t.Helper()
+	if err := transport.Prepare(context.Background(), deps); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- transport.Run(context.Background()) }()
+	t.Cleanup(func() {
+		if err := transport.Stop(context.Background()); err != nil {
+			t.Errorf("Stop() error = %v", err)
+		}
+		if err := <-runDone; err != nil {
+			t.Errorf("Run() error = %v", err)
+		}
+	})
+	conn, err := grpc.NewClient(
+		"passthrough:///"+transport.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error = %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// A panic in an RPC handler used to end the process (audit probe E).
+func TestRecoversPanicsInRPCHandlers(t *testing.T) {
+	logger := &recordingLogger{}
+	deps := testDeps(&panickingModule{})
+	deps.Logger = logger
+	conn := serveTransport(t, New(Config{Addr: "127.0.0.1:0"}), deps)
+	client := grpc_health_v1.NewHealthClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "boom") {
+		t.Fatalf("unary panic error = %v, want codes.Internal without the panic value", err)
+	}
+	watch, err := client.Watch(ctx, &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("Watch() error = %v", err)
+	}
+	if _, err := watch.Recv(); status.Code(err) != codes.Internal || strings.Contains(err.Error(), "boom") {
+		t.Fatalf("stream panic error = %v, want codes.Internal without the panic value", err)
+	}
+	if _, err := client.List(ctx, &grpc_health_v1.HealthListRequest{}); err != nil {
+		t.Fatalf("List() after panics error = %v, want the server still serving", err)
+	}
+
+	entries := logger.snapshot()
+	if len(entries) != 2 {
+		t.Fatalf("error logs = %+v, want one per panic", entries)
+	}
+	for i, method := range []string{"/grpc.health.v1.Health/Check", "/grpc.health.v1.Health/Watch"} {
+		entry := entries[i]
+		var panicErr *fw.PanicError
+		err, _ := entry.args["error"].(error)
+		if entry.msg != "recovered panic" || entry.args["method"] != method || entry.args["transport"] != defaultName ||
+			!errors.As(err, &panicErr) || !strings.Contains(fmt.Sprint(entry.args["stack"]), "grpc_test.go") {
+			t.Fatalf("log %d = %+v, want a recovered panic for %s with its stack", i, entry, method)
+		}
+	}
+}
+
+func TestServerOptionsApplyAfterDefaults(t *testing.T) {
+	var intercepted atomic.Int64
+	countCalls := func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		intercepted.Add(1)
+		return handler(ctx, request)
+	}
+	logger := &recordingLogger{}
+	deps := testDeps(&panickingModule{})
+	deps.Logger = logger
+	transport := New(Config{Addr: "127.0.0.1:0", ServerOptions: []grpc.ServerOption{
+		// A plain UnaryInterceptor must not clash with the chained defaults.
+		grpc.UnaryInterceptor(countCalls),
+		grpc.MaxRecvMsgSize(64),
+	}})
+	client := grpc_health_v1.NewHealthClient(serveTransport(t, transport, deps))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if _, err := client.List(ctx, &grpc_health_v1.HealthListRequest{}); err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if intercepted.Load() != 1 {
+		t.Fatalf("caller interceptor calls = %d, want 1", intercepted.Load())
+	}
+	large := &grpc_health_v1.HealthCheckRequest{Service: strings.Repeat("x", 100)}
+	if _, err := client.Check(ctx, large); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("oversized request error = %v, want ResourceExhausted from MaxRecvMsgSize", err)
+	}
+	if _, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{}); status.Code(err) != codes.Internal {
+		t.Fatalf("panic with caller options error = %v, want codes.Internal from the default recovery", err)
+	}
+}
+
+func TestPrepareRejectsServerWithServerOptions(t *testing.T) {
+	transport := New(Config{
+		Addr:          "127.0.0.1:0",
+		Server:        grpc.NewServer(),
+		ServerOptions: []grpc.ServerOption{grpc.MaxRecvMsgSize(64)},
+	})
+	err := transport.Prepare(context.Background(), testDeps())
+	if err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("Prepare() error = %v, want Server and ServerOptions rejected", err)
+	}
+	if transport.Addr() != nil {
+		t.Fatal("rejected configuration bound a listener")
+	}
+}
+
+func TestDefaultServerLimitsConcurrentStreams(t *testing.T) {
+	tests := []struct {
+		name    string
+		options []grpc.ServerOption
+		want    uint32
+	}{
+		{name: "default", want: defaultMaxConcurrentStreams},
+		{name: "overridden", options: []grpc.ServerOption{grpc.MaxConcurrentStreams(7)}, want: 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := New(Config{Addr: "127.0.0.1:0", ServerOptions: tt.options})
+			serveTransport(t, transport, testDeps())
+			if got := advertisedMaxConcurrentStreams(t, transport.Addr().String()); got != tt.want {
+				t.Fatalf("advertised max concurrent streams = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// advertisedMaxConcurrentStreams reads SETTINGS_MAX_CONCURRENT_STREAMS from
+// the first HTTP/2 SETTINGS frame the server at addr sends.
+func advertisedMaxConcurrentStreams(t *testing.T, addr string) uint32 {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	// The HTTP/2 client preface, then an empty SETTINGS frame.
+	if _, err := conn.Write(append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 0, 0, 0x4, 0, 0, 0, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 9)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		t.Fatal(err)
+	}
+	if header[3] != 0x4 {
+		t.Fatalf("first server frame type = %d, want SETTINGS", header[3])
+	}
+	payload := make([]byte, int(header[0])<<16|int(header[1])<<8|int(header[2]))
+	if _, err := io.ReadFull(conn, payload); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i+6 <= len(payload); i += 6 {
+		if binary.BigEndian.Uint16(payload[i:]) == 0x3 { // SETTINGS_MAX_CONCURRENT_STREAMS
+			return binary.BigEndian.Uint32(payload[i+2:])
+		}
+	}
+	t.Fatal("server SETTINGS frame does not limit concurrent streams")
+	return 0
 }
