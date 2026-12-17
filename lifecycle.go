@@ -50,6 +50,9 @@ func (s appState) String() string {
 // fails. With no transports configured, Start runs a worker-only application.
 // An App can be started only once.
 //
+// A panic in a hook, runner or transport that fw calls is recovered, logged with
+// its stack, and handled like an error returned by that code; see PanicError.
+//
 // The caller reports returned errors; fw logs lifecycle events and operational
 // warnings, not the terminal result. Use stderr or a logger that outlives the app:
 // managed logging services may already be closed when Start returns.
@@ -251,6 +254,7 @@ func (a *App) waitForShutdown(parent context.Context, failures <-chan error) shu
 func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transports []Transport) error {
 	a.transition(appStateStopping)
 	a.ready.Store(false)
+	a.health.close()
 	a.cancelRuntime(trigger.cause)
 
 	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
@@ -263,6 +267,9 @@ func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transpo
 	if err := a.stopTransports(workCtx, transports); err != nil {
 		return a.abortShutdown(errors.Join(startupErr, err))
 	}
+	if err := a.health.wait(workCtx); err != nil {
+		return a.abortShutdown(errors.Join(startupErr, err))
+	}
 	if err := a.stopModules(workCtx, nil); err != nil {
 		return a.abortShutdown(errors.Join(startupErr, err))
 	}
@@ -272,6 +279,7 @@ func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transpo
 func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, components *componentGroup) error {
 	a.transition(appStateStopping)
 	a.ready.Store(false)
+	a.health.close()
 	components.stopping.Store(true)
 
 	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
@@ -281,9 +289,13 @@ func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, c
 
 	a.cancelRuntime(trigger.cause)
 	// Stop consumers completely before stopping any of their dependencies.
+	// Health checks call into modules and services, so they finish first too.
 	err := a.stopTransports(workCtx, transports)
 	if err == nil {
 		err = waitForComponents(workCtx, components.transportsDone, "transports")
+	}
+	if err == nil {
+		err = a.health.wait(workCtx)
 	}
 	if err == nil {
 		err = a.stopModules(workCtx, components.moduleDone)
@@ -396,9 +408,10 @@ func (a *App) stopModules(ctx context.Context, runners map[ModuleName]<-chan str
 		module := a.initializedModules[i]
 		stopper, ok := module.(Stopper)
 		if ok {
-			a.logger.Info("stopping module", "module", module.Name())
-			if err := stopper.Stop(ctx); err != nil {
-				return fmt.Errorf("fw: stop module %q: %w", module.Name(), err)
+			name := module.Name()
+			a.logger.Info("stopping module", "module", name)
+			if err := a.call("module", string(name), "Stop", func() error { return stopper.Stop(ctx) }); err != nil {
+				return fmt.Errorf("fw: stop module %q: %w", name, err)
 			}
 		}
 		if err := waitForComponents(ctx, runners[module.Name()], fmt.Sprintf("module runner %q", module.Name())); err != nil {
@@ -414,9 +427,10 @@ func (a *App) stopApplicationServices(ctx context.Context, runners map[string]<-
 		_, finalizer := service.(Finalizer)
 		stopper, ok := service.(Stopper)
 		if ok && !finalizer {
-			a.logger.Info("stopping service", "service", service.Name())
-			if err := stopper.Stop(ctx); err != nil {
-				return fmt.Errorf("fw: stop application service %q: %w", service.Name(), err)
+			name := service.Name()
+			a.logger.Info("stopping service", "service", name)
+			if err := a.call("service", name, "Stop", func() error { return stopper.Stop(ctx) }); err != nil {
+				return fmt.Errorf("fw: stop application service %q: %w", name, err)
 			}
 		}
 		if err := waitForComponents(ctx, runners[service.Name()], fmt.Sprintf("application service runner %q", service.Name())); err != nil {
@@ -447,9 +461,10 @@ func waitForComponents(ctx context.Context, done <-chan struct{}, name string) e
 func (a *App) prepareTransports(ctx context.Context, deps TransportDeps) ([]Transport, error) {
 	prepared := make([]Transport, 0, len(a.transports))
 	for _, transport := range a.transports {
-		a.logger.Info("preparing transport", "transport", transport.Name())
-		if err := transport.Prepare(ctx, deps); err != nil {
-			return prepared, fmt.Errorf("fw: prepare transport %q: %w", transport.Name(), err)
+		name := transport.Name()
+		a.logger.Info("preparing transport", "transport", name)
+		if err := a.call("transport", name, "Prepare", func() error { return transport.Prepare(ctx, deps) }); err != nil {
+			return prepared, fmt.Errorf("fw: prepare transport %q: %w", name, err)
 		}
 		prepared = append(prepared, transport)
 	}
@@ -487,9 +502,10 @@ func (a *App) startComponents(ctx context.Context, transports []Transport) *comp
 		transportWG.Add(1)
 		go func() {
 			defer transportWG.Done()
-			a.logger.Info("starting transport", "transport", transport.Name())
-			err := transport.Run(ctx)
-			components.recordTransportResult(ctx, transport.Name(), err)
+			name := transport.Name()
+			a.logger.Info("starting transport", "transport", name)
+			err := a.call("transport", name, "Run", func() error { return transport.Run(ctx) })
+			components.recordTransportResult(ctx, name, err)
 		}()
 	}
 
@@ -498,14 +514,20 @@ func (a *App) startComponents(ctx context.Context, transports []Transport) *comp
 		if !ok {
 			continue
 		}
-		components.moduleDone[module.Name()] = components.startRunner(ctx, "module", string(module.Name()), runner)
+		name := module.Name()
+		components.moduleDone[name] = components.startRunner(ctx, "module", string(name), func() error {
+			return a.call("module", string(name), "Run", func() error { return runner.Run(ctx) })
+		})
 	}
 	for _, service := range a.preRegistered {
 		runner, ok := service.(Runner)
 		if !ok {
 			continue
 		}
-		components.serviceDone[service.Name()] = components.startRunner(ctx, "application service", service.Name(), runner)
+		name := service.Name()
+		components.serviceDone[name] = components.startRunner(ctx, "application service", name, func() error {
+			return a.call("service", name, "Run", func() error { return runner.Run(ctx) })
+		})
 	}
 
 	if len(transports) == 0 {
@@ -519,11 +541,11 @@ func (a *App) startComponents(ctx context.Context, transports []Transport) *comp
 	return components
 }
 
-func (g *componentGroup) startRunner(ctx context.Context, kind, name string, runner Runner) <-chan struct{} {
+func (g *componentGroup) startRunner(ctx context.Context, kind, name string, run func() error) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := runner.Run(ctx)
+		err := run()
 		if context.Cause(ctx) != nil && (err == nil || cancellationError(ctx, err)) {
 			return
 		}
@@ -573,9 +595,10 @@ func (a *App) stopTransports(ctx context.Context, transports []Transport) error 
 	for _, transport := range transports {
 		go func() {
 			defer stops.Done()
-			a.logger.Info("stopping transport", "transport", transport.Name())
-			if err := transport.Stop(ctx); err != nil {
-				errorsCh <- fmt.Errorf("fw: stop transport %q: %w", transport.Name(), err)
+			name := transport.Name()
+			a.logger.Info("stopping transport", "transport", name)
+			if err := a.call("transport", name, "Stop", func() error { return transport.Stop(ctx) }); err != nil {
+				errorsCh <- fmt.Errorf("fw: stop transport %q: %w", name, err)
 			}
 		}()
 	}

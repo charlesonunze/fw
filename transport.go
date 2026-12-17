@@ -11,6 +11,11 @@ const defaultShutdownTimeout = 30 * time.Second
 // TransportDeps contains the application facilities available while a
 // transport prepares its handlers and listener. Modules must be treated as
 // read-only and Health returns a sanitized application health report.
+//
+// Health is cheap to call per request: concurrent callers share one
+// evaluation, and a completed evaluation answers new callers for up to one
+// second. A caller whose context ends stops waiting without cancelling the
+// checks, and gets an unhealthy report.
 type TransportDeps struct {
 	Modules []Module
 	Logger  Logger

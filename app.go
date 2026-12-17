@@ -90,8 +90,15 @@ func New(config Config) *App {
 // to readiness by default and are shut down gracefully on exit. Use As to
 // expose additional interface contracts, DependsOn to declare lifecycle
 // dependencies, and OptionalReadiness for a non-critical dependency whose
-// health must remain visible. Call RegisterService before Start.
+// health must remain visible. Call RegisterService before Start: afterwards it
+// returns an error, because the service would never be started, health
+// checked or closed. It is safe for concurrent use.
 func (a *App) RegisterService(svc Service, options ...RegistrationOption) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.state != appStateNew {
+		return fmt.Errorf("fw: register application service: application is %s; register services before Start", a.state)
+	}
 	if a.services == nil {
 		a.services = NewServiceRegistry()
 	}
@@ -120,7 +127,14 @@ func (a *App) RegisterService(svc Service, options ...RegistrationOption) error 
 
 // RegisterModules adds modules to the app. Argument order does not control
 // lifecycle order; fw derives that from each module's Imports declaration.
+// Call RegisterModules before Start: afterwards it panics, because the modules
+// would never be started or closed. It is safe for concurrent use.
 func (a *App) RegisterModules(modules ...Module) {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.state != appStateNew {
+		panic(fmt.Sprintf("fw: RegisterModules called after Start (application is %s)", a.state))
+	}
 	a.modules = append(a.modules, modules...)
 }
 
@@ -173,11 +187,12 @@ func (a *App) setup() error {
 // registerModules calls Register in dependency order before initialization.
 func (a *App) registerModules() error {
 	for _, mod := range a.modules {
-		a.logger.Info("registering module", "module", mod.Name())
+		name := mod.Name()
+		a.logger.Info("registering module", "module", name)
 		a.registeredModules = append(a.registeredModules, mod)
 		deps := a.moduleDeps(mod)
-		if err := mod.Register(deps); err != nil {
-			return fmt.Errorf("fw: failed to register module %q: %w", mod.Name(), err)
+		if err := a.call("module", string(name), "Register", func() error { return mod.Register(deps) }); err != nil {
+			return fmt.Errorf("fw: failed to register module %q: %w", name, err)
 		}
 	}
 	return nil
@@ -186,11 +201,12 @@ func (a *App) registerModules() error {
 // initModules calls Init after every module has registered its services.
 func (a *App) initModules(ctx context.Context) error {
 	for _, mod := range a.registeredModules {
-		a.logger.Info("initializing module", "module", mod.Name())
+		name := mod.Name()
+		a.logger.Info("initializing module", "module", name)
 		a.initializedModules = append(a.initializedModules, mod)
 		deps := a.moduleDeps(mod)
-		if err := mod.Init(ctx, deps); err != nil {
-			return fmt.Errorf("fw: failed to initialize module %q: %w", mod.Name(), err)
+		if err := a.call("module", string(name), "Init", func() error { return mod.Init(ctx, deps) }); err != nil {
+			return fmt.Errorf("fw: failed to initialize module %q: %w", name, err)
 		}
 	}
 	return nil
@@ -217,9 +233,10 @@ func (a *App) closeResources() error {
 			if _, ok := svc.(Finalizer); ok {
 				continue
 			}
-			a.logger.Info("closing service", "service", svc.Name())
-			if err := svc.Close(); err != nil {
-				closeErrors = append(closeErrors, fmt.Errorf("fw: close application service %q: %w", svc.Name(), err))
+			name := svc.Name()
+			a.logger.Info("closing service", "service", name)
+			if err := a.call("service", name, "Close", svc.Close); err != nil {
+				closeErrors = append(closeErrors, fmt.Errorf("fw: close application service %q: %w", name, err))
 			}
 		}
 
@@ -239,17 +256,18 @@ func (a *App) finalizeApplicationServices(ctx context.Context) error {
 				continue
 			}
 
-			if err := finalizer.Finalize(ctx); err != nil {
+			name := svc.Name()
+			if err := a.call("service", name, "Finalize", func() error { return finalizer.Finalize(ctx) }); err != nil {
 				finalizeErrors = append(finalizeErrors, fmt.Errorf(
 					"fw: finalize application service %q: %w",
-					svc.Name(),
+					name,
 					err,
 				))
 			}
-			if err := svc.Close(); err != nil {
+			if err := a.call("service", name, "Close", svc.Close); err != nil {
 				finalizeErrors = append(finalizeErrors, fmt.Errorf(
 					"fw: close application service %q: %w",
-					svc.Name(),
+					name,
 					err,
 				))
 			}
@@ -260,9 +278,10 @@ func (a *App) finalizeApplicationServices(ctx context.Context) error {
 }
 
 func (a *App) closeModule(mod Module) error {
-	a.logger.Info("closing module", "module", mod.Name())
-	if err := mod.Close(); err != nil {
-		return fmt.Errorf("fw: close module %q: %w", mod.Name(), err)
+	name := mod.Name()
+	a.logger.Info("closing module", "module", name)
+	if err := a.call("module", string(name), "Close", mod.Close); err != nil {
+		return fmt.Errorf("fw: close module %q: %w", name, err)
 	}
 	return nil
 }

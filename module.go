@@ -30,10 +30,12 @@ type Module interface {
 	Init(ctx context.Context, deps *Deps) error
 
 	// Health reports whether the module is healthy. fw aggregates results for
-	// the configured HTTP readiness and gRPC health services.
-	// It must honor context cancellation. Return nil if healthy, or an error
-	// describing the problem if not. Errors are logged on health transitions but
-	// are not exposed by built-in health endpoints, so they must not contain secrets.
+	// the configured HTTP readiness and gRPC health services, running every
+	// check concurrently with a five-second deadline and never running the same
+	// check twice at once. It must honor context cancellation. Return nil if
+	// healthy, or an error describing the problem if not. Errors are logged on
+	// health transitions but are not exposed by built-in health endpoints, so
+	// they must not contain secrets.
 	Health(ctx context.Context) error
 
 	// Close gracefully shuts down the module and releases resources. It must be

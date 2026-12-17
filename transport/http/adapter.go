@@ -15,7 +15,18 @@ import (
 type Adapter interface {
 	http.Handler
 	RegisterModules([]fw.Module) error
+	// Deprecated: The transport serves the health endpoints itself and no
+	// longer calls RegisterHealth. It will be removed from Adapter in v0.6.0.
 	RegisterHealth(live, ready http.HandlerFunc)
+}
+
+// RouteChecker is an optional Adapter method set. With it, Prepare fails when
+// the router has a route that the transport's health endpoints would shadow.
+type RouteChecker interface {
+	// HasRoute reports whether a route for method is registered with
+	// exactly pattern. Patterns compare as written, so a wildcard or
+	// parameter route does not match a literal path.
+	HasRoute(method, pattern string) bool
 }
 
 // RegisterModules validates and registers native HTTP modules for router R.

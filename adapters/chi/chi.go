@@ -96,7 +96,29 @@ func (c *Adapter) RegisterModules(modules []fw.Module) error {
 	return fwhttp.RegisterModules[chi.Router](modules, c.r)
 }
 
+// HasRoute reports whether the router has a route for method with exactly
+// pattern. The HTTP transport uses it to refuse routes that its health
+// endpoints would shadow.
+func (c *Adapter) HasRoute(method, pattern string) bool {
+	if c == nil || c.r == nil {
+		return false
+	}
+	err := chi.Walk(c.r, func(routeMethod, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if routeMethod == method && route == pattern {
+			return errRouteFound
+		}
+		return nil
+	})
+	return errors.Is(err, errRouteFound)
+}
+
+// errRouteFound ends the route walk in HasRoute.
+var errRouteFound = errors.New("route found")
+
 // RegisterHealth exposes the HTTP transport's health handlers.
+//
+// Deprecated: Since fw v0.5.1 the HTTP transport serves its health endpoints
+// itself and does not call RegisterHealth. It remains for fw v0.5.0.
 func (c *Adapter) RegisterHealth(live, ready http.HandlerFunc) {
 	c.r.Get("/health/live", live)
 	c.r.Get("/health/ready", ready)

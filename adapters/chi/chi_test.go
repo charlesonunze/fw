@@ -2,14 +2,19 @@ package chi
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charlesonunze/fw"
+	fwhttp "github.com/charlesonunze/fw/transport/http"
 	chi "github.com/go-chi/chi/v5"
 )
+
+var _ fwhttp.RouteChecker = (*Adapter)(nil)
 
 type nativeModule struct {
 	routes func(chi.Router)
@@ -186,5 +191,107 @@ func TestServeHTTPPreservesPatternWhenNoChiRouteMatches(t *testing.T) {
 
 	if request.Pattern != "/fallback/" {
 		t.Fatalf("outer request pattern = %q, want preserved fallback pattern", request.Pattern)
+	}
+}
+
+type nopLogger struct{}
+
+func (nopLogger) Info(string, ...any)     {}
+func (nopLogger) Error(string, ...any)    {}
+func (nopLogger) Debug(string, ...any)    {}
+func (nopLogger) Warn(string, ...any)     {}
+func (l nopLogger) With(...any) fw.Logger { return l }
+
+func transportDeps(modules ...fw.Module) fw.TransportDeps {
+	return fw.TransportDeps{
+		Modules: modules,
+		Logger:  nopLogger{},
+		Health: func(context.Context) fw.HealthReport {
+			return fw.HealthReport{Healthy: true}
+		},
+	}
+}
+
+// The same message is expected from the gin adapter's tests.
+const healthRouteConflict = "http route GET /health/live conflicts with the liveness endpoint; " +
+	"move the route or set fwhttp.Config.Health.LivePath"
+
+func noContent(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
+
+// runTransport runs a prepared transport until the test ends and returns its
+// base URL and a client whose connections close before the transport stops.
+func runTransport(t *testing.T, transport *fwhttp.Transport) (string, *http.Client) {
+	t.Helper()
+	runDone := make(chan error, 1)
+	go func() { runDone <- transport.Run(context.Background()) }()
+	t.Cleanup(func() {
+		if err := transport.Stop(context.Background()); err != nil {
+			t.Errorf("Stop() error = %v", err)
+		}
+		if err := <-runDone; err != nil {
+			t.Errorf("Run() error = %v", err)
+		}
+	})
+	client := &http.Client{Timeout: 2 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	return "http://" + transport.Addr().String(), client
+}
+
+func TestHasRouteMatchesPatternsExactly(t *testing.T) {
+	router := chi.NewRouter()
+	router.Get("/health/live", noContent)
+	router.Route("/api", func(r chi.Router) { r.Post("/items/{id}", noContent) })
+	router.Get("/files/*", noContent)
+	adapter := NewAdapter(router)
+
+	for _, tt := range []struct {
+		method, pattern string
+		want            bool
+	}{
+		{http.MethodGet, "/health/live", true},
+		{http.MethodPost, "/health/live", false},
+		{http.MethodGet, "/health/live/", false},
+		{http.MethodPost, "/api/items/{id}", true},
+		{http.MethodPost, "/api/items/42", false},
+		{http.MethodGet, "/files/*", true},
+		{http.MethodGet, "/files/readme", false},
+	} {
+		if got := adapter.HasRoute(tt.method, tt.pattern); got != tt.want {
+			t.Errorf("HasRoute(%s, %s) = %v, want %v", tt.method, tt.pattern, got, tt.want)
+		}
+	}
+	if (*Adapter)(nil).HasRoute(http.MethodGet, "/") || NewAdapter(nil).HasRoute(http.MethodGet, "/") {
+		t.Fatal("HasRoute without a router reported a route")
+	}
+}
+
+// A module route at a health path used to replace the health endpoint
+// silently (audit probe F).
+func TestTransportRejectsModuleRouteAtHealthPath(t *testing.T) {
+	module := &nativeModule{routes: func(r chi.Router) { r.Get("/health/live", noContent) }}
+	transport := fwhttp.New(NewAdapter(chi.NewRouter()), fwhttp.Config{Addr: "127.0.0.1:0"})
+	err := transport.Prepare(context.Background(), transportDeps(module))
+	if err == nil || err.Error() != healthRouteConflict {
+		t.Fatalf("Prepare() error = %v, want %q", err, healthRouteConflict)
+	}
+}
+
+func TestTransportServesHealthBesideCatchAllRoute(t *testing.T) {
+	module := &nativeModule{routes: func(r chi.Router) { r.Get("/*", noContent) }}
+	transport := fwhttp.New(NewAdapter(chi.NewRouter()), fwhttp.Config{Addr: "127.0.0.1:0"})
+	if err := transport.Prepare(context.Background(), transportDeps(module)); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	baseURL, client := runTransport(t, transport)
+	for path, want := range map[string]int{"/health/live": http.StatusOK, "/anything": http.StatusNoContent} {
+		response, err := client.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s error = %v", path, err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if response.StatusCode != want {
+			t.Errorf("GET %s = %d, want %d", path, response.StatusCode, want)
+		}
 	}
 }
