@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -107,8 +110,14 @@ func TestPrepareUsesDefaultsAndRegistersHTTPModules(t *testing.T) {
 	if transport.server.IdleTimeout != defaultIdleTimeout {
 		t.Fatalf("IdleTimeout = %s, want %s", transport.server.IdleTimeout, defaultIdleTimeout)
 	}
-	if transport.server.ReadTimeout != 0 || transport.server.WriteTimeout != 0 {
-		t.Fatalf("streaming-sensitive timeouts should remain unset: %+v", transport.server)
+	if transport.server.ReadTimeout != defaultReadTimeout {
+		t.Fatalf("ReadTimeout = %s, want %s", transport.server.ReadTimeout, defaultReadTimeout)
+	}
+	if transport.server.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %s, want unset so streaming responses are not cut short", transport.server.WriteTimeout)
+	}
+	if transport.server.ErrorLog == nil {
+		t.Fatal("ErrorLog is nil, want net/http errors routed to the application logger")
 	}
 }
 
@@ -157,11 +166,12 @@ func TestPreparePreservesCustomServerSettings(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = transport.Stop(context.Background()) })
 
-	if transport.server != server || server.Handler != router || server.Addr != "127.0.0.1:0" {
+	if transport.server != server || server.Handler == nil || server.Addr != "127.0.0.1:0" {
 		t.Fatalf("custom server was not configured: %+v", server)
 	}
-	if server.ReadHeaderTimeout != time.Second || server.IdleTimeout != time.Minute {
-		t.Fatalf("custom server timeouts changed: %+v", server)
+	if server.ReadHeaderTimeout != time.Second || server.IdleTimeout != time.Minute ||
+		server.ReadTimeout != 0 || server.ErrorLog != nil {
+		t.Fatalf("custom server settings changed: %+v", server)
 	}
 }
 
@@ -433,5 +443,334 @@ func waitForSignal(t *testing.T, signal <-chan struct{}, name string) {
 	case <-signal:
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for %s", name)
+	}
+}
+
+type logEntry struct {
+	level string
+	msg   string
+	args  map[string]any
+}
+
+type recordingLogger struct {
+	testLogger
+	mu      sync.Mutex
+	entries []logEntry
+}
+
+func (l *recordingLogger) Error(msg string, args ...any) { l.add("error", msg, args) }
+func (l *recordingLogger) Warn(msg string, args ...any)  { l.add("warn", msg, args) }
+func (l *recordingLogger) With(...any) fw.Logger         { return l }
+
+func (l *recordingLogger) add(level, msg string, args []any) {
+	attrs := make(map[string]any, len(args)/2)
+	for i := 0; i+1 < len(args); i += 2 {
+		if key, ok := args[i].(string); ok {
+			attrs[key] = args[i+1]
+		}
+	}
+	l.mu.Lock()
+	l.entries = append(l.entries, logEntry{level: level, msg: msg, args: attrs})
+	l.mu.Unlock()
+}
+
+func waitForLog(t *testing.T, logger *recordingLogger, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(logger.find(msg)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for log %q", msg)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (l *recordingLogger) find(msg string) []logEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var found []logEntry
+	for _, entry := range l.entries {
+		if entry.msg == msg {
+			found = append(found, entry)
+		}
+	}
+	return found
+}
+
+// serve prepares and runs transport and returns its base URL. The transport
+// stops when the test ends.
+func serve(t *testing.T, transport *Transport, deps fw.TransportDeps) string {
+	t.Helper()
+	if err := transport.Prepare(context.Background(), deps); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- transport.Run(context.Background()) }()
+	t.Cleanup(func() {
+		if err := transport.Stop(context.Background()); err != nil {
+			t.Errorf("Stop() error = %v", err)
+		}
+		if err := <-runDone; err != nil {
+			t.Errorf("Run() error = %v", err)
+		}
+	})
+	return "http://" + transport.Addr().String()
+}
+
+func TestHandlerPanicReturns500AndServerKeepsServing(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/panic", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	router.Get("/ok", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	logger := &recordingLogger{}
+	deps := testDeps()
+	deps.Logger = logger
+	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	response, err := client.Get(baseURL + "/panic")
+	if err != nil {
+		t.Fatalf("GET /panic error = %v, want a 500 response", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("GET /panic status = %d, want 500", response.StatusCode)
+	}
+	response, err = client.Get(baseURL + "/ok")
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ok after a panic = %v, %v; want the server still serving", response, err)
+	}
+	_ = response.Body.Close()
+
+	entries := logger.find("recovered panic")
+	if len(entries) != 1 {
+		t.Fatalf("recovered panic logs = %+v, want 1", entries)
+	}
+	var panicErr *fw.PanicError
+	err, _ = entries[0].args["error"].(error)
+	if entries[0].level != "error" || entries[0].args["method"] != http.MethodGet || entries[0].args["path"] != "/panic" ||
+		!errors.As(err, &panicErr) || !strings.Contains(fmt.Sprint(entries[0].args["stack"]), "http_test.go") {
+		t.Fatalf("recovered panic log = %+v, want method, path, error and stack", entries[0])
+	}
+}
+
+func TestErrAbortHandlerStillAbortsTheResponse(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/abort", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	logger := &recordingLogger{}
+	deps := testDeps()
+	deps.Logger = logger
+	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
+
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(baseURL + "/abort")
+	if err == nil {
+		_ = response.Body.Close()
+		t.Fatalf("GET /abort status = %d, want the connection aborted", response.StatusCode)
+	}
+	if entries := logger.find("recovered panic"); len(entries) != 0 {
+		t.Fatalf("recovered panic logs = %+v, want none for a deliberate abort", entries)
+	}
+}
+
+func TestRequestBodyLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		maxBodyBytes  int64
+		contentLength int64 // -1 sends the body without a declared length
+		bodySize      int
+		wantStatus    int
+		wantReadErr   bool
+	}{
+		{name: "default limit rejects a declared length", contentLength: defaultMaxBodyBytes + 1, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "default limit accepts a declared length", contentLength: 1024, bodySize: 1024, wantStatus: http.StatusOK},
+		{name: "declared length over the limit", maxBodyBytes: 16, contentLength: 17, bodySize: 17, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "undeclared length over the limit", maxBodyBytes: 16, contentLength: -1, bodySize: 32, wantStatus: http.StatusBadRequest, wantReadErr: true},
+		{name: "body within the limit", maxBodyBytes: 16, contentLength: -1, bodySize: 16, wantStatus: http.StatusOK},
+		{name: "negative limit disables it", maxBodyBytes: -1, contentLength: -1, bodySize: defaultMaxBodyBytes + 1, wantStatus: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var readErr error
+			var handled bool
+			router := newTestRouter()
+			router.add(http.MethodPost, "/upload", func(w http.ResponseWriter, r *http.Request) {
+				handled = true
+				if _, readErr = io.Copy(io.Discard, r.Body); readErr != nil {
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			})
+			transport := New(router, Config{Addr: "127.0.0.1:0", MaxBodyBytes: tt.maxBodyBytes})
+			if err := transport.Prepare(context.Background(), testDeps()); err != nil {
+				t.Fatalf("Prepare() error = %v", err)
+			}
+			t.Cleanup(func() { _ = transport.Stop(context.Background()) })
+
+			request := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(strings.Repeat("x", tt.bodySize)))
+			request.ContentLength = tt.contentLength
+			recorder := httptest.NewRecorder()
+			transport.server.Handler.ServeHTTP(recorder, request)
+
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", recorder.Code, tt.wantStatus)
+			}
+			if tt.wantStatus == http.StatusRequestEntityTooLarge && handled {
+				t.Fatal("handler ran for a declared length over the limit")
+			}
+			var maxBytesErr *http.MaxBytesError
+			if got := errors.As(readErr, &maxBytesErr); got != tt.wantReadErr {
+				t.Fatalf("read error = %v, want MaxBytesError: %t", readErr, tt.wantReadErr)
+			}
+		})
+	}
+}
+
+func TestServerErrorsReachTheApplicationLogger(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/twice", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		w.WriteHeader(http.StatusOK) // net/http reports a superfluous WriteHeader
+	})
+	logger := &recordingLogger{}
+	deps := testDeps()
+	deps.Logger = logger
+	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
+
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(baseURL + "/twice")
+	if err != nil {
+		t.Fatalf("GET /twice error = %v", err)
+	}
+	_ = response.Body.Close()
+
+	entries := logger.find("http server error")
+	if len(entries) != 1 || entries[0].level != "warn" || entries[0].args["transport"] != defaultName ||
+		!strings.Contains(fmt.Sprint(entries[0].args["error"]), "superfluous response.WriteHeader") {
+		t.Fatalf("http server error logs = %+v, want the superfluous WriteHeader warning", entries)
+	}
+}
+
+func TestUpgradeRequestPanicAbortsTheConnection(t *testing.T) {
+	tests := []struct {
+		name   string
+		hijack bool
+	}{
+		{name: "before the handler takes the connection"},
+		{name: "after the handler takes the connection", hijack: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := newTestRouter()
+			router.Get("/ws", func(w http.ResponseWriter, _ *http.Request) {
+				if tt.hijack {
+					conn, buffer, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Errorf("Hijack() error = %v", err)
+						return
+					}
+					defer conn.Close()
+					_, _ = buffer.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+					_ = buffer.Flush()
+				}
+				panic("boom")
+			})
+			logger := &recordingLogger{}
+			deps := testDeps()
+			deps.Logger = logger
+			baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
+
+			conn, err := net.Dial("tcp", strings.TrimPrefix(baseURL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: test\r\n\r\n")
+			reply, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("reading the reply: %v", err)
+			}
+
+			want := ""
+			if tt.hijack {
+				want = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"
+			}
+			if string(reply) != want {
+				t.Fatalf("reply = %q, want %q and then the connection closed", reply, want)
+			}
+			// A handler that took the connection closes it while the panic
+			// unwinds, before the recovery logs.
+			waitForLog(t, logger, "recovered panic")
+			// Answering 500 on a hijacked connection would log a warning
+			// right after the panic.
+			time.Sleep(50 * time.Millisecond)
+			if entries := logger.find("recovered panic"); len(entries) != 1 {
+				t.Fatalf("recovered panic logs = %+v, want 1", entries)
+			}
+			if entries := logger.find("http server error"); len(entries) != 0 {
+				t.Fatalf("http server error logs = %+v, want none", entries)
+			}
+		})
+	}
+}
+
+func TestCustomServerStillRecoversAndLimitsBodies(t *testing.T) {
+	router := newTestRouter()
+	router.Get("/panic", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	server := &http.Server{}
+	transport := New(router, Config{Addr: "127.0.0.1:0", Server: server, MaxBodyBytes: 8})
+	if err := transport.Prepare(context.Background(), testDeps()); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Stop(context.Background()) })
+
+	recorder := httptest.NewRecorder()
+	server.Handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("panicking route status = %d, want 500", recorder.Code)
+	}
+	recorder = httptest.NewRecorder()
+	server.Handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("more than eight bytes")))
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", recorder.Code)
+	}
+}
+
+// ReadTimeout bounds reading the request, not the handler: net/http clears
+// the deadline once the body is read. Streaming handlers rely on that.
+func TestReadTimeoutDoesNotCancelLongHandlers(t *testing.T) {
+	router := newTestRouter()
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case <-time.After(300 * time.Millisecond):
+			_, _ = w.Write([]byte("ok"))
+		}
+	}
+	router.Get("/slow", slow)
+	router.add(http.MethodPost, "/slow", slow)
+	transport := New(router, Config{Addr: "127.0.0.1:0"})
+	if err := transport.Prepare(context.Background(), testDeps()); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	transport.server.ReadTimeout = 50 * time.Millisecond
+	runDone := make(chan error, 1)
+	go func() { runDone <- transport.Run(context.Background()) }()
+	t.Cleanup(func() {
+		_ = transport.Stop(context.Background())
+		<-runDone
+	})
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		request, _ := http.NewRequest(method, "http://"+transport.Addr().String()+"/slow", strings.NewReader("body"))
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatalf("%s /slow error = %v", method, err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("%s /slow = %d %q, want 200 ok after the read timeout", method, response.StatusCode, body)
+		}
 	}
 }

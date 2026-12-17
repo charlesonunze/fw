@@ -18,21 +18,40 @@ const (
 	defaultName              = "http"
 	defaultAddr              = ":8888"
 	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = time.Minute
 	defaultIdleTimeout       = 2 * time.Minute
+	// defaultMaxBodyBytes matches gRPC's default maximum message size.
+	defaultMaxBodyBytes = 4 << 20
 )
 
 // Middleware wraps an HTTP handler.
 type Middleware func(http.Handler) http.Handler
 
-// Config configures an HTTP transport. Addr defaults to ":8888". A
-// framework-created server uses conservative header-read and idle timeouts.
+// Config configures an HTTP transport. Addr defaults to ":8888".
+//
+// A framework-created server allows 5 seconds to read request headers, 60
+// seconds to read a whole request and 2 minutes of idle keep-alive, and writes
+// net/http's own errors to the application logger. It sets no WriteTimeout,
+// which would cut streaming responses short. A handler that streams a long
+// request body can lift its read deadline with
+// http.NewResponseController(w).SetReadDeadline(time.Time{}).
+//
 // When Server is provided, the transport owns its lifecycle, sets its Addr and
 // Handler, and leaves all other settings unchanged.
+//
+// Whichever server is used, every request passes through panic recovery and
+// the MaxBodyBytes limit. A panicking handler is logged with its stack and
+// answered with 500; a panicking upgrade request is aborted instead.
 type Config struct {
 	Name       string
 	Addr       string
 	Server     *http.Server
 	Middleware []Middleware
+	// MaxBodyBytes limits request bodies. Zero means 4 MiB and a negative
+	// value means no limit. A request that declares a larger Content-Length
+	// gets 413 before any handler runs; reading past the limit fails with
+	// *http.MaxBytesError.
+	MaxBodyBytes int64
 }
 
 // Transport owns one HTTP server runtime.
@@ -118,6 +137,12 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 			return fmt.Errorf("http middleware %d returned a nil handler", i)
 		}
 	}
+	maxBodyBytes := t.config.MaxBodyBytes
+	if maxBodyBytes == 0 {
+		maxBodyBytes = defaultMaxBodyBytes
+	}
+	handler = limitBody(maxBodyBytes, handler)
+	handler = recoverPanics(t.Name(), deps.Logger, handler)
 
 	addr := t.config.Addr
 	if addr == "" {
@@ -143,7 +168,9 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	if server == nil {
 		server = &http.Server{
 			ReadHeaderTimeout: defaultReadHeaderTimeout,
+			ReadTimeout:       defaultReadTimeout,
 			IdleTimeout:       defaultIdleTimeout,
+			ErrorLog:          newErrorLog(t.Name(), deps.Logger),
 		}
 	}
 	server.Addr = addr
