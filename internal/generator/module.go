@@ -119,7 +119,8 @@ type moduleTemplate struct {
 	tmpl   string
 }
 
-// moduleTemplates lists the files of a module with the given transport.
+// moduleTemplates lists the files of a module with the given transport. The
+// module file is the same for every transport.
 func moduleTemplates(transport, router string) []moduleTemplate {
 	templates := []moduleTemplate{
 		{"_module.go", moduleWiringTmpl},
@@ -128,17 +129,22 @@ func moduleTemplates(transport, router string) []moduleTemplate {
 		{"_repository.go", moduleRepositoryTmpl},
 		{"_repository_memory.go", moduleMemoryRepositoryTmpl},
 	}
-	switch transport {
-	case ModuleTransportHTTP:
-		tmpl := moduleHTTPTmpl
-		if router == routerGin {
-			tmpl = moduleGinHTTPTmpl
-		}
-		templates = append(templates, moduleTemplate{"_http.go", tmpl})
-	case ModuleTransportGRPC:
-		templates = append(templates, moduleTemplate{"_grpc.go", moduleGRPCTmpl})
+	if transport != ModuleTransportNone {
+		templates = append(templates, transportTemplate(transport, router))
 	}
 	return templates
+}
+
+// transportTemplate returns the file that serves a module over a transport.
+func transportTemplate(transport, router string) moduleTemplate {
+	switch {
+	case transport == ModuleTransportGRPC:
+		return moduleTemplate{"_grpc.go", moduleGRPCTmpl}
+	case router == routerGin:
+		return moduleTemplate{"_http.go", moduleGinHTTPTmpl}
+	default:
+		return moduleTemplate{"_http.go", moduleHTTPTmpl}
+	}
 }
 
 // renderModuleFiles renders a module's files in memory.
@@ -162,13 +168,13 @@ func checkModuleFiles(input string, data moduleData) error {
 	for _, router := range []string{routerChi, routerGin} {
 		all := data
 		all.Transport, all.Router = ModuleTransportHTTP, router
-		templates := append(moduleTemplates(ModuleTransportHTTP, router), moduleTemplate{"_grpc.go", moduleGRPCTmpl})
+		templates := append(moduleTemplates(ModuleTransportHTTP, router), transportTemplate(ModuleTransportGRPC, ""))
 		files, err := renderModuleFiles(all, templates)
 		if err != nil {
 			return err
 		}
-		if err := checkGenerated(input, files); err != nil {
-			return err
+		if err := checkGenerated(files); err != nil {
+			return fmt.Errorf("invalid name %q: %w", input, err)
 		}
 	}
 	return nil
@@ -230,13 +236,13 @@ type service struct {
 	repo Repository
 }
 
-// NewService creates a Service.
-func NewService(repo Repository) *service {
+// NewService creates a Service that stores {{ .Kebab }} records in repo.
+func NewService(repo Repository) Service {
 	return &service{repo: repo}
 }
 
-// Name returns the service's operational identity.
-func (*service) Name() string { return "{{ .Kebab }}.service" }
+// Name returns the service's operational name, which is its module's name.
+func (*service) Name() string { return string(Name) }
 
 // Health reports whether the service is ready.
 func (*service) Health(context.Context) error { return nil }
@@ -244,17 +250,15 @@ func (*service) Health(context.Context) error { return nil }
 // Close cleans up resources held by the service.
 func (*service) Close() error { return nil }
 
-// Create creates a {{ .Kebab }}.
+// Create stores a new {{ .Kebab }} and sets its ID.
 func (s *service) Create(ctx context.Context, entity *{{ .Pascal }}) error {
 	return s.repo.Create(ctx, entity)
 }
 
-// GetByID returns a {{ .Kebab }} by ID.
+// GetByID returns the {{ .Kebab }} with the given ID, or ErrNotFound.
 func (s *service) GetByID(ctx context.Context, id string) (*{{ .Pascal }}, error) {
 	return s.repo.FindByID(ctx, id)
 }
-
-var _ Service = (*service)(nil)
 `
 
 var moduleMemoryRepositoryTmpl = `package {{ .Package }}
@@ -309,21 +313,55 @@ func generateID() string {
 var moduleHTTPTmpl = `package {{ .Package }}
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 
+	"github.com/charlesonunze/fw"
+	fwrouter "github.com/charlesonunze/fw/adapters/chi"
 	"github.com/go-chi/chi/v5"
 )
 
-// HTTPHandler handles HTTP requests for the {{ .Kebab }} module.
-type HTTPHandler struct {
-	service Service
+// RegisterRoutes exposes the module's HTTP routes.
+func (m *Module) RegisterRoutes(r chi.Router) {
+	h := NewHTTPHandler(m.service, m.logger)
+	r.Route("/{{ .Kebab }}", func(r chi.Router) {
+		r.Post("/", h.Create)
+		r.Get("/{id}", h.GetByID)
+	})
 }
 
-// NewHTTPHandler creates an HTTPHandler.
-func NewHTTPHandler(service Service) *HTTPHandler {
-	return &HTTPHandler{service: service}
+var _ fwrouter.Module = (*Module)(nil)
+
+// HTTPHandler serves {{ .Kebab }} requests over HTTP.
+type HTTPHandler struct {
+	service Service
+	logger  fw.Logger
+}
+
+// NewHTTPHandler creates an HTTPHandler that logs server errors to logger.
+func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler {
+	return &HTTPHandler{service: service, logger: logger}
+}
+
+// Create handles POST /{{ .Kebab }}.
+func (h *HTTPHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var entity {{ .Pascal }}
+	if err := json.NewDecoder(r.Body).Decode(&entity); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := h.service.Create(r.Context(), &entity); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, entity)
 }
 
 // GetByID handles GET /{{ .Kebab }}/{id}.
@@ -334,11 +372,19 @@ func (h *HTTPHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		h.serverError(w, r, err)
 		return
 	}
-
 	writeJSON(w, http.StatusOK, entity)
+}
+
+// serverError answers 500 and logs err, unless the client cancelled the
+// request.
+func (h *HTTPHandler) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if !errors.Is(err, context.Canceled) {
+		h.logger.Error("{{ .Kebab }} request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -351,20 +397,54 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 var moduleGinHTTPTmpl = `package {{ .Package }}
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
+	"github.com/charlesonunze/fw"
+	fwrouter "github.com/charlesonunze/fw/adapters/gin"
 	"github.com/gin-gonic/gin"
 )
 
-// HTTPHandler handles HTTP requests for the {{ .Kebab }} module.
-type HTTPHandler struct {
-	service Service
+// RegisterRoutes exposes the module's HTTP routes.
+func (m *Module) RegisterRoutes(r gin.IRouter) {
+	h := NewHTTPHandler(m.service, m.logger)
+	routes := r.Group("/{{ .Kebab }}")
+	routes.POST("", h.Create)
+	routes.GET("/:id", h.GetByID)
 }
 
-// NewHTTPHandler creates an HTTPHandler.
-func NewHTTPHandler(service Service) *HTTPHandler {
-	return &HTTPHandler{service: service}
+var _ fwrouter.Module = (*Module)(nil)
+
+// HTTPHandler serves {{ .Kebab }} requests over HTTP.
+type HTTPHandler struct {
+	service Service
+	logger  fw.Logger
+}
+
+// NewHTTPHandler creates an HTTPHandler that logs server errors to logger.
+func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler {
+	return &HTTPHandler{service: service, logger: logger}
+}
+
+// Create handles POST /{{ .Kebab }}.
+func (h *HTTPHandler) Create(c *gin.Context) {
+	var entity {{ .Pascal }}
+	if err := json.NewDecoder(c.Request.Body).Decode(&entity); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON body"})
+		return
+	}
+	if err := h.service.Create(c.Request.Context(), &entity); err != nil {
+		h.serverError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, entity)
 }
 
 // GetByID handles GET /{{ .Kebab }}/:id.
@@ -375,10 +455,19 @@ func (h *HTTPHandler) GetByID(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+		h.serverError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, entity)
+}
+
+// serverError answers 500 and logs err, unless the client cancelled the
+// request.
+func (h *HTTPHandler) serverError(c *gin.Context, err error) {
+	if !errors.Is(err, context.Canceled) {
+		h.logger.Error("{{ .Kebab }} request failed", "method", c.Request.Method, "path", c.Request.URL.Path, "error", err)
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 }
 `
 
@@ -388,45 +477,67 @@ import (
 	"context"
 	"errors"
 
+	"github.com/charlesonunze/fw"
 	{{ .Package }}pb "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// GRPCHandler exposes the {{ .Kebab }} service over gRPC.
+// RegisterGRPC exposes the module's gRPC service.
+func (m *Module) RegisterGRPC(server *grpc.Server) {
+	{{ .Package }}pb.Register{{ .Pascal }}ServiceServer(server, NewGRPCHandler(m.service, m.logger))
+}
+
+// GRPCHandler serves {{ .Kebab }} requests over gRPC.
 type GRPCHandler struct {
 	{{ .Package }}pb.Unimplemented{{ .Pascal }}ServiceServer
 	service Service
+	logger  fw.Logger
 }
 
-// NewGRPCHandler creates a GRPCHandler.
-func NewGRPCHandler(service Service) *GRPCHandler {
-	return &GRPCHandler{service: service}
+// NewGRPCHandler creates a GRPCHandler that logs server errors to logger.
+func NewGRPCHandler(service Service, logger fw.Logger) *GRPCHandler {
+	return &GRPCHandler{service: service, logger: logger}
 }
 
-// Get{{ .Pascal }} handles the generated Get{{ .Pascal }} RPC.
+// Create{{ .Pascal }} handles the Create{{ .Pascal }} RPC.
+func (h *GRPCHandler) Create{{ .Pascal }}(
+	ctx context.Context,
+	_ *{{ .Package }}pb.Create{{ .Pascal }}Request,
+) (*{{ .Package }}pb.Create{{ .Pascal }}Response, error) {
+	var entity {{ .Pascal }}
+	if err := h.service.Create(ctx, &entity); err != nil {
+		return nil, h.statusError("Create{{ .Pascal }}", err)
+	}
+	return &{{ .Package }}pb.Create{{ .Pascal }}Response{Id: entity.ID}, nil
+}
+
+// Get{{ .Pascal }} handles the Get{{ .Pascal }} RPC.
 func (h *GRPCHandler) Get{{ .Pascal }}(
 	ctx context.Context,
 	request *{{ .Package }}pb.Get{{ .Pascal }}Request,
 ) (*{{ .Package }}pb.Get{{ .Pascal }}Response, error) {
 	entity, err := h.service.GetByID(ctx, request.GetId())
-	switch {
-	case errors.Is(err, ErrNotFound):
-		return nil, status.Error(codes.NotFound, "{{ .Kebab }} not found")
-	case errors.Is(err, context.Canceled):
-		return nil, status.Error(codes.Canceled, context.Canceled.Error())
-	case errors.Is(err, context.DeadlineExceeded):
-		return nil, status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
-	case err != nil:
-		return nil, status.Error(codes.Internal, "internal server error")
+	if err != nil {
+		return nil, h.statusError("Get{{ .Pascal }}", err)
 	}
 	return &{{ .Package }}pb.Get{{ .Pascal }}Response{Id: entity.ID}, nil
 }
 
-// RegisterGRPC exposes the module's gRPC service.
-func (m *Module) RegisterGRPC(server *grpc.Server) {
-	{{ .Package }}pb.Register{{ .Pascal }}ServiceServer(server, m.handler)
+// statusError maps err to a gRPC status, and logs the errors that become
+// codes.Internal.
+func (h *GRPCHandler) statusError(method string, err error) error {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return status.Error(codes.NotFound, "{{ .Kebab }} not found")
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, context.Canceled.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())
+	}
+	h.logger.Error("{{ .Kebab }} request failed", "method", method, "error", err)
+	return status.Error(codes.Internal, "internal server error")
 }
 `
 
@@ -436,28 +547,18 @@ import (
 	"context"
 
 	"github.com/charlesonunze/fw"
-	{{- if eq .Transport "http" }}
-	fwrouter "github.com/charlesonunze/fw/adapters/{{ .Router }}"
-	{{- if eq .Router "gin" }}
-	"github.com/gin-gonic/gin"
-	{{- else }}
-	"github.com/go-chi/chi/v5"
-	{{- end }}
-	{{- end }}
 )
 
-// Module owns the {{ .Kebab }} domain and its transports.
+// Name identifies the {{ .Kebab }} module. Modules that depend on it list it
+// in Imports.
+const Name fw.ModuleName = "{{ .Kebab }}"
+
+// Module owns the {{ .Kebab }} domain. Its transports, in files of their own,
+// build their handlers from the service and logger it keeps.
 type Module struct {
 	service Service
-	{{- if eq .Transport "http" }}
-	handler *HTTPHandler
-	{{- else if eq .Transport "grpc" }}
-	handler *GRPCHandler
-	{{- end }}
+	logger  fw.Logger
 }
-
-// Name identifies the {{ .Kebab }} module.
-const Name fw.ModuleName = "{{ .Kebab }}"
 
 // New creates a {{ .Kebab }} module.
 func New() *Module {
@@ -470,39 +571,16 @@ func (m *Module) Name() fw.ModuleName { return Name }
 // Imports declares this module's direct dependencies.
 func (m *Module) Imports() []fw.ModuleName { return nil }
 
-// Register constructs and exposes the module's services.
+// Register builds the module's service and exposes it to the app.
 func (m *Module) Register(deps *fw.Deps) error {
-	repo := NewMemoryRepository()
-	m.service = NewService(repo)
+	m.logger = deps.Logger
+	m.service = NewService(NewMemoryRepository())
 	return deps.Services.Register(m.service, fw.As[Service]())
 }
 
-// Init completes the module's internal wiring.
-func (m *Module) Init(_ context.Context, _ *fw.Deps) error {
-	{{- if eq .Transport "http" }}
-	m.handler = NewHTTPHandler(m.service)
-	{{- else if eq .Transport "grpc" }}
-	m.handler = NewGRPCHandler(m.service)
-	{{- end }}
-	return nil
-}
-
-	{{- if eq .Transport "http" }}
-// RegisterRoutes exposes the module's HTTP routes.
-{{- if eq .Router "gin" }}
-func (m *Module) RegisterRoutes(r gin.IRouter) {
-	r.Group("/{{ .Kebab }}").GET("/:id", m.handler.GetByID)
-}
-{{- else }}
-func (m *Module) RegisterRoutes(r chi.Router) {
-	r.Route("/{{ .Kebab }}", func(r chi.Router) {
-		r.Get("/{id}", m.handler.GetByID)
-	})
-}
-{{- end }}
-
-var _ fwrouter.Module = (*Module)(nil)
-	{{- end }}
+// Init completes wiring that needs the services of imported modules, which
+// deps resolves here. This module needs none yet.
+func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 
 // Health reports whether the module is ready.
 func (m *Module) Health(ctx context.Context) error {

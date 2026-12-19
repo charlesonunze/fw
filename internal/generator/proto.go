@@ -279,9 +279,17 @@ package {{ .Package }}.v1;
 
 option go_package = "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb;{{ .Package }}pb";
 
-// {{ .Pascal }}Service manages {{ .Kebab }} operations.
+// {{ .Pascal }}Service manages {{ .Kebab }} records.
 service {{ .Pascal }}Service {
+  rpc Create{{ .Pascal }}(Create{{ .Pascal }}Request) returns (Create{{ .Pascal }}Response);
   rpc Get{{ .Pascal }}(Get{{ .Pascal }}Request) returns (Get{{ .Pascal }}Response);
+}
+
+// Create{{ .Pascal }}Request holds the fields of a new {{ .Kebab }}.
+message Create{{ .Pascal }}Request {}
+
+message Create{{ .Pascal }}Response {
+  string id = 1;
 }
 
 message Get{{ .Pascal }}Request {

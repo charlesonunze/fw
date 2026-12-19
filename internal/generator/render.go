@@ -142,11 +142,12 @@ func mainNames() (map[string]bool, error) {
 	return reserved, nil
 }
 
-// checkGenerated parses the generated Go files of one or more packages and
-// rejects a name whose code would declare an identifier twice in a package,
-// or import two packages under one name in a file. Callers include the files
-// a later command could add, so a name that works now keeps working.
-func checkGenerated(input string, files []renderedFile) error {
+// checkGenerated parses the Go files of one or more packages and reports an
+// identifier declared twice in a package, two imports under one name in a
+// file, or an import whose name its package also declares. Callers include
+// the files a later command could add, so a name that works now keeps
+// working, and a module's own files when they add to it.
+func checkGenerated(files []renderedFile) error {
 	type parsedFile struct {
 		path string
 		file *ast.File
@@ -159,7 +160,7 @@ func checkGenerated(input string, files []renderedFile) error {
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
 		if err != nil {
-			return fmt.Errorf("parse generated %s: %w", rendered.path, err)
+			return fmt.Errorf("parse %s: %w", rendered.path, err)
 		}
 		parsed = append(parsed, parsedFile{path: rendered.path, file: file})
 		inPackage := declared[file.Name.Name]
@@ -170,8 +171,8 @@ func checkGenerated(input string, files []renderedFile) error {
 		for _, name := range packageDeclarations(file) {
 			if other, ok := inPackage[name]; ok {
 				return fmt.Errorf(
-					"invalid name %q: package %s would declare %s twice, in %s and %s",
-					input, file.Name.Name, name, filepath.Base(other), filepath.Base(rendered.path),
+					"package %s would declare %s twice, in %s and %s",
+					file.Name.Name, name, filepath.Base(other), filepath.Base(rendered.path),
 				)
 			}
 			inPackage[name] = rendered.path
@@ -186,14 +187,14 @@ func checkGenerated(input string, files []renderedFile) error {
 			}
 			path, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
-				return fmt.Errorf("parse import in generated %s: %w", p.path, err)
+				return fmt.Errorf("parse import in %s: %w", p.path, err)
 			}
 			if other, ok := imported[name]; ok {
-				return fmt.Errorf("invalid name %q: %s would import %s and %s under one name, %s", input, filepath.Base(p.path), other, path, name)
+				return fmt.Errorf("%s would import %s and %s under one name, %s", filepath.Base(p.path), other, path, name)
 			}
 			imported[name] = path
 			if _, ok := declared[p.file.Name.Name][name]; ok {
-				return fmt.Errorf("invalid name %q: %s would import %s as %s, which package %s also declares", input, filepath.Base(p.path), path, name, p.file.Name.Name)
+				return fmt.Errorf("%s would import %s as %s, which package %s also declares", filepath.Base(p.path), path, name, p.file.Name.Name)
 			}
 		}
 	}

@@ -30,8 +30,8 @@ func NewService(w io.Writer, name, modPath string) (err error) {
 		return err
 	}
 	files := []renderedFile{file}
-	if err := checkGenerated(name, files); err != nil {
-		return err
+	if err := checkGenerated(files); err != nil {
+		return fmt.Errorf("invalid name %q: %w", name, err)
 	}
 
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
@@ -64,6 +64,9 @@ import (
 	"github.com/charlesonunze/fw"
 )
 
+// Name is the service's operational name.
+const Name = "{{ .Kebab }}"
+
 // Service is the application-wide {{ .Kebab }} service contract.
 type Service interface {
 	fw.Service
@@ -76,14 +79,12 @@ func New() Service {
 	return &service{}
 }
 
-// Name returns the service's operational identity.
-func (*service) Name() string { return "{{ .Kebab }}" }
+// Name returns the service's operational name.
+func (*service) Name() string { return Name }
 
 // Health reports whether the service is ready.
 func (*service) Health(context.Context) error { return nil }
 
 // Close releases resources owned by the service.
 func (*service) Close() error { return nil }
-
-var _ Service = (*service)(nil)
 `

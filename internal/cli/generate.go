@@ -13,7 +13,7 @@ func newGenerateCommand() *cobra.Command {
 		Use:   "generate",
 		Short: "Generate code (modules, services, protos, etc.)",
 	}
-	cmd.AddCommand(newModuleCommand(), newServiceCommand(), newProtoCommand())
+	cmd.AddCommand(newModuleCommand(), newServiceCommand(), newTransportCommand(), newProtoCommand())
 	return cmd
 }
 
@@ -27,7 +27,8 @@ func newModuleCommand() *cobra.Command {
 Name it with lowercase words separated by hyphens. order-item gives package
 orderitem, type OrderItem, route /order-item and const Name "order-item".
 
-Supported transports are http, grpc, and none. HTTP is the default.`,
+Supported transports are http, grpc, and none. HTTP is the default. Add
+another transport later with 'fw generate transport'.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			modPath, err := generator.DetectModulePath(".")
@@ -59,6 +60,31 @@ ratelimiter and the service name "rate-limiter".`,
 			return generator.NewService(cmd.OutOrStdout(), args[0], modPath)
 		},
 	}
+}
+
+func newTransportCommand() *cobra.Command {
+	var config generator.ModuleConfig
+	cmd := &cobra.Command{
+		Use:   "transport <module>",
+		Short: "Add an HTTP or gRPC transport to an existing module",
+		Long: `Add an HTTP or gRPC transport to an existing module.
+
+--transport http writes <package>_http.go for the project's router.
+--transport grpc writes proto/<package>/v1/<package>.proto, its Go code and
+<package>_grpc.go.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			modPath, err := generator.DetectModulePath(".")
+			if err != nil {
+				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+			}
+			return generator.AddTransport(cmd.OutOrStdout(), args[0], modPath, config)
+		},
+	}
+	cmd.Flags().StringVar(&config.Transport, "transport", "", "Transport to add: http or grpc")
+	cmd.Flags().StringVar(&config.Router, "router", "", "HTTP router: chi or gin (defaults to .fw.json)")
+	_ = cmd.MarkFlagRequired("transport")
+	return cmd
 }
 
 func newProtoCommand() *cobra.Command {

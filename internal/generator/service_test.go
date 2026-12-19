@@ -33,16 +33,18 @@ func TestNewServiceCreatesPrefixedApplicationService(t *testing.T) {
 		"type Service interface",
 		"fw.Service",
 		"type service struct",
-		"// Name returns the service's operational identity.",
+		`const Name = "mailer"`,
 		"func New() Service",
-		`func (*service) Name() string { return "mailer" }`,
+		"func (*service) Name() string { return Name }",
 		"func (*service) Health(context.Context) error",
 		"func (*service) Close() error",
-		"var _ Service = (*service)(nil)",
 	} {
 		if !strings.Contains(string(content), declaration) {
 			t.Errorf("generated service missing %q:\n%s", declaration, content)
 		}
+	}
+	if strings.Contains(string(content), "var _ Service") {
+		t.Errorf("generated service keeps a redundant interface check:\n%s", content)
 	}
 	if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
 		t.Fatalf("generated service is invalid Go: %v\n%s", err, content)
@@ -134,7 +136,7 @@ func TestNewServiceDerivesEveryNameFromMultiWordInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(%q) error = %v", path, err)
 	}
-	for _, declaration := range []string{"package ratelimiter", `func (*service) Name() string { return "rate-limiter" }`} {
+	for _, declaration := range []string{"package ratelimiter", `const Name = "rate-limiter"`} {
 		if !strings.Contains(string(content), declaration) {
 			t.Errorf("generated service missing %q:\n%s", declaration, content)
 		}

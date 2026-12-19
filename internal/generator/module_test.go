@@ -68,13 +68,19 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		`const Name fw.ModuleName = "user"`,
 		"func (m *Module) Imports() []fw.ModuleName",
 		"service Service",
+		"logger  fw.Logger",
 		"func (m *Module) Register(deps *fw.Deps) error",
+		"m.logger = deps.Logger",
 		"fw.As[Service]()",
-		"func (m *Module) Init(_ context.Context, _ *fw.Deps) error",
-		"func (m *Module) RegisterRoutes(r chi.Router)",
+		"func (m *Module) Init(context.Context, *fw.Deps) error { return nil }",
 	} {
 		if !strings.Contains(string(wiring), declaration) {
 			t.Errorf("generated module missing %q:\n%s", declaration, wiring)
+		}
+	}
+	for _, unexpected := range []string{"RegisterRoutes", "HTTPHandler", "chi"} {
+		if strings.Contains(string(wiring), unexpected) {
+			t.Errorf("generated module file holds transport code %q:\n%s", unexpected, wiring)
 		}
 	}
 
@@ -86,21 +92,64 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		"type Service interface",
 		"fw.Service",
 		"type service struct",
-		"// Name returns the service's operational identity.",
-		"func NewService(repo Repository) *service",
-		"var _ Service = (*service)(nil)",
+		"func NewService(repo Repository) Service",
+		"func (*service) Name() string { return string(Name) }",
 	} {
 		if !strings.Contains(string(service), declaration) {
 			t.Errorf("generated service missing %q:\n%s", declaration, service)
 		}
+	}
+	if strings.Contains(string(service), "var _ Service") {
+		t.Errorf("generated service keeps a redundant interface check:\n%s", service)
 	}
 
 	handler, err := os.ReadFile(filepath.Join(base, "user_http.go"))
 	if err != nil {
 		t.Fatalf("ReadFile(user_http.go) error = %v", err)
 	}
-	if !strings.Contains(string(handler), "service Service") {
-		t.Errorf("generated HTTP handler does not depend on Service interface:\n%s", handler)
+	for _, declaration := range []string{
+		"func (m *Module) RegisterRoutes(r chi.Router)",
+		"h := NewHTTPHandler(m.service, m.logger)",
+		`r.Route("/user", func(r chi.Router) {`,
+		`r.Post("/", h.Create)`,
+		`r.Get("/{id}", h.GetByID)`,
+		"func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler",
+	} {
+		if !strings.Contains(string(handler), declaration) {
+			t.Errorf("generated HTTP handler missing %q:\n%s", declaration, handler)
+		}
+	}
+}
+
+func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
+	var first []byte
+	for _, transport := range []struct{ transport, router string }{
+		{ModuleTransportHTTP, routerChi},
+		{ModuleTransportHTTP, routerGin},
+		{ModuleTransportGRPC, ""},
+		{ModuleTransportNone, ""},
+	} {
+		data := moduleData{
+			names:      names{Package: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
+			ModulePath: "example.com/app",
+			Transport:  transport.transport,
+			Router:     transport.router,
+		}
+		files, err := renderModuleFiles(data, moduleTemplates(transport.transport, transport.router))
+		if err != nil {
+			t.Fatal(err)
+		}
+		module := files[0]
+		if filepath.Base(module.path) != "orderitem_module.go" {
+			t.Fatalf("first file = %s, want orderitem_module.go", module.path)
+		}
+		if first == nil {
+			first = module.content
+			continue
+		}
+		if !bytes.Equal(module.content, first) {
+			t.Errorf("module file for %s %s differs:\n%s\nwant:\n%s", transport.transport, transport.router, module.content, first)
+		}
 	}
 }
 
@@ -136,7 +185,7 @@ func TestNewModuleCreatesTransportlessModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(worker_module.go) error = %v", err)
 	}
-	for _, unexpected := range []string{"RegisterRoutes", "RegisterGRPC", "fwhttp", "grpc.Server", "handler"} {
+	for _, unexpected := range []string{"RegisterRoutes", "RegisterGRPC", "fwhttp", "grpc.Server", "Handler"} {
 		if strings.Contains(string(wiring), unexpected) {
 			t.Errorf("transportless module contains %q:\n%s", unexpected, wiring)
 		}
@@ -171,7 +220,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(user_module.go) error = %v", err)
 	}
-	if !strings.Contains(string(wiring), "handler *GRPCHandler") || strings.Contains(string(wiring), "fwhttp") {
+	if strings.Contains(string(wiring), "GRPC") || strings.Contains(string(wiring), "fwhttp") {
 		t.Errorf("generated gRPC module wiring is incorrect:\n%s", wiring)
 	}
 
@@ -181,8 +230,11 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	}
 	for _, declaration := range []string{
 		"type GRPCHandler struct",
-		"func NewGRPCHandler(service Service) *GRPCHandler",
+		"func NewGRPCHandler(service Service, logger fw.Logger) *GRPCHandler",
 		"func (m *Module) RegisterGRPC(server *grpc.Server)",
+		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
+		"func (h *GRPCHandler) CreateUser(",
+		"func (h *GRPCHandler) GetUser(",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated gRPC handler missing %q:\n%s", declaration, handler)
@@ -334,9 +386,10 @@ func TestNewModuleDerivesEveryNameFromMultiWordInput(t *testing.T) {
 			}
 
 			for file, declarations := range map[string][]string{
-				"orderitem_module.go": {`const Name fw.ModuleName = "order-item"`, `r.Route("/order-item", func(r chi.Router) {`},
-				"orderitem_model.go":  {"type OrderItem struct"},
-				"orderitem_http.go":   {`"order-item not found"`},
+				"orderitem_module.go":  {`const Name fw.ModuleName = "order-item"`},
+				"orderitem_model.go":   {"type OrderItem struct"},
+				"orderitem_service.go": {"func (*service) Name() string { return string(Name) }"},
+				"orderitem_http.go":    {`r.Route("/order-item", func(r chi.Router) {`, `"order-item not found"`},
 			} {
 				content, err := os.ReadFile(filepath.Join(base, file))
 				if err != nil {
