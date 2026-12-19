@@ -65,8 +65,9 @@ func newProtoCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "proto [module]",
 		Short: "Scaffold a .proto file for a module and generate Go code via protoc",
-		Long: `With a module name: creates proto/<module>.proto and generates pb.go files.
-Without arguments: regenerates Go code for all .proto files under proto/.`,
+		Long: `With a module name: creates proto/<package>/v1/<package>.proto, where buf
+expects it, and generates its Go code in the module's pb directory.
+Without arguments: regenerates Go code for every proto/<package>/v1/<package>.proto.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {

@@ -74,7 +74,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 	var proto renderedFile
 	protoFile, pbOut := protoPaths(n)
 	if transport == ModuleTransportGRPC {
-		if proto, err = renderProto(protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
+		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
 			return err
 		}
 	}

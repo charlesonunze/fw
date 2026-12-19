@@ -154,7 +154,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	}
 
 	for _, path := range []string{
-		filepath.Join("proto", "user.proto"),
+		filepath.Join("proto", "user", "v1", "user.proto"),
 		filepath.Join("internal", "modules", "user", "user_grpc.go"),
 		filepath.Join("internal", "modules", "user", "pb", "user.pb.go"),
 		filepath.Join("internal", "modules", "user", "pb", "user_grpc.pb.go"),
@@ -195,7 +195,7 @@ func TestNewModuleRollsBackGRPCModuleWhenProtoExists(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
-	protoPath := filepath.Join("proto", "user.proto")
+	protoPath := filepath.Join("proto", "user", "v1", "user.proto")
 	writeFixture(t, protoPath, "existing")
 
 	err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})

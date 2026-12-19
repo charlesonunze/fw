@@ -56,6 +56,10 @@ func TestProjectMainTemplateSupportsRouters(t *testing.T) {
 			if !strings.Contains(string(content), tt.wantConfig) {
 				t.Errorf("generated main missing config %q:\n%s", tt.wantConfig, content)
 			}
+			releaseMode := "if os.Getenv(gin.EnvGinMode) == \"\" {\n\t\tgin.SetMode(gin.ReleaseMode)\n\t}\n\trouter := gin.New()"
+			if got := strings.Contains(string(content), releaseMode); got != (tt.router == routerGin) {
+				t.Errorf("generated main sets gin's release mode = %v, want %v:\n%s", got, tt.router == routerGin, content)
+			}
 			if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
 				t.Errorf("generated main is invalid Go: %v\n%s", err, content)
 			}
