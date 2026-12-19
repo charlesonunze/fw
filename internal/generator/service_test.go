@@ -54,8 +54,25 @@ func TestNewServiceCreatesPrefixedApplicationService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir() error = %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "mailer_service.go" {
-		t.Fatalf("generated service files = %v, want [mailer_service.go]", entries)
+	if len(entries) != 2 || entries[0].Name() != "mailer_service.go" || entries[1].Name() != "mailer_service_test.go" {
+		t.Fatalf("generated service files = %v, want [mailer_service.go mailer_service_test.go]", entries)
+	}
+
+	test, err := os.ReadFile(filepath.Join(filepath.Dir(path), "mailer_service_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"package mailer_test",
+		`"example.com/app/internal/services/mailer"`,
+		"service := mailer.New()",
+		"got != mailer.Name",
+		"service.Health(t.Context())",
+		"service.Close()",
+	} {
+		if !strings.Contains(string(test), want) {
+			t.Errorf("generated test missing %q:\n%s", want, test)
+		}
 	}
 }
 

@@ -118,28 +118,85 @@ func mainNames() (map[string]bool, error) {
 		for _, spec := range file.Imports {
 			reserved[importName(spec)] = true
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			switch node := node.(type) {
-			case *ast.FuncDecl:
-				reserved[node.Name.Name] = true
-			case *ast.AssignStmt:
-				if node.Tok == token.DEFINE {
-					for _, expression := range node.Lhs {
-						if ident, ok := expression.(*ast.Ident); ok {
-							reserved[ident.Name] = true
-						}
-					}
-				}
-			case *ast.ValueSpec:
-				for _, ident := range node.Names {
-					reserved[ident.Name] = true
-				}
-			}
-			return true
-		})
+		for name := range declaredNames(file) {
+			reserved[name] = true
+		}
 	}
-	delete(reserved, "_")
 	return reserved, nil
+}
+
+// declaredNames returns every name a file declares, in any scope: its
+// package-level declarations, and the parameters and variables of its
+// functions.
+func declaredNames(file *ast.File) map[string]bool {
+	declared := map[string]bool{}
+	addFields := func(fields *ast.FieldList) {
+		if fields == nil {
+			return
+		}
+		for _, field := range fields.List {
+			for _, name := range field.Names {
+				declared[name.Name] = true
+			}
+		}
+	}
+	addIdents := func(expressions ...ast.Expr) {
+		for _, expression := range expressions {
+			if ident, ok := expression.(*ast.Ident); ok {
+				declared[ident.Name] = true
+			}
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.FuncDecl:
+			declared[node.Name.Name] = true
+			addFields(node.Recv)
+		case *ast.FuncType:
+			addFields(node.TypeParams)
+			addFields(node.Params)
+			addFields(node.Results)
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				addIdents(node.Lhs...)
+			}
+		case *ast.RangeStmt:
+			if node.Tok == token.DEFINE {
+				addIdents(node.Key, node.Value)
+			}
+		case *ast.ValueSpec:
+			for _, ident := range node.Names {
+				declared[ident.Name] = true
+			}
+		case *ast.TypeSpec:
+			declared[node.Name.Name] = true
+		}
+		return true
+	})
+	delete(declared, "_")
+	return declared
+}
+
+// checkHiddenImports reports a generated file that declares the name of one
+// of its imports, such as a test variable named like the package it tests.
+// The declaration would hide the import.
+func checkHiddenImports(files []renderedFile) error {
+	for _, rendered := range files {
+		if filepath.Ext(rendered.path) != ".go" {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rendered.path, err)
+		}
+		declared := declaredNames(file)
+		for _, spec := range file.Imports {
+			if name := importName(spec); declared[name] {
+				return fmt.Errorf("%s would declare %s, which hides its import of %s", filepath.Base(rendered.path), name, spec.Path.Value)
+			}
+		}
+	}
+	return nil
 }
 
 // checkGenerated parses the Go files of one or more packages and reports an

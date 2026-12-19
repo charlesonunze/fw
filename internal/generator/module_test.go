@@ -27,6 +27,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		"user_repository.go",
 		"user_repository_memory.go",
 		"user_service.go",
+		"user_service_test.go",
 	}
 
 	entries, err := os.ReadDir(base)
@@ -50,8 +51,12 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 			t.Errorf("ParseFile(%q) error = %v", path, err)
 			continue
 		}
-		if file.Name.Name != "user" {
-			t.Errorf("package in %q = %q, want user", path, file.Name.Name)
+		wantPackage := "user"
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			wantPackage = "user_test"
+		}
+		if file.Name.Name != wantPackage {
+			t.Errorf("package in %q = %q, want %s", path, file.Name.Name, wantPackage)
 		}
 	}
 
@@ -121,6 +126,29 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 	}
 }
 
+func TestNewModuleGeneratesAServiceTest(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join("internal", "modules", "orderitem", "orderitem_service_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"package orderitem_test",
+		`"example.com/app/internal/modules/orderitem"`,
+		"service := orderitem.NewService(orderitem.NewMemoryRepository())",
+		"func TestServiceCreatesAndGetsOrderItem(t *testing.T)",
+		"func TestServiceReportsUnknownOrderItem(t *testing.T)",
+		"errors.Is(err, orderitem.ErrNotFound)",
+	} {
+		if !strings.Contains(string(content), want) {
+			t.Errorf("generated test missing %q:\n%s", want, content)
+		}
+	}
+}
+
 func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
 	var first []byte
 	for _, transport := range []struct{ transport, router string }{
@@ -176,6 +204,7 @@ func TestNewModuleCreatesTransportlessModule(t *testing.T) {
 		"worker_repository.go",
 		"worker_repository_memory.go",
 		"worker_service.go",
+		"worker_service_test.go",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("generated files = %v, want %v", got, want)
@@ -380,8 +409,12 @@ func TestNewModuleDerivesEveryNameFromMultiWordInput(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ParseFile(%q) error = %v", path, err)
 				}
-				if file.Name.Name != "orderitem" {
-					t.Errorf("package in %q = %q, want orderitem", path, file.Name.Name)
+				wantPackage := "orderitem"
+				if strings.HasSuffix(entry.Name(), "_test.go") {
+					wantPackage = "orderitem_test"
+				}
+				if file.Name.Name != wantPackage {
+					t.Errorf("package in %q = %q, want %s", path, file.Name.Name, wantPackage)
 				}
 			}
 

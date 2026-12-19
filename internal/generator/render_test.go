@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"strings"
@@ -36,6 +38,10 @@ func TestNewModuleRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 		{"nul", "Go won't import package nul"},
 		{"com1", "Go won't import package com1"},
 		{"go-to", "its package name goto is a Go keyword"},
+		{"t", `t_service_test.go would declare t, which hides its import of "example.com/app/internal/modules/t"`},
+		{"created", `created_service_test.go would declare created, which hides its import of "example.com/app/internal/modules/created"`},
+		{"testing", "testing_service_test.go would import testing and example.com/app/internal/modules/testing under one name, testing"},
+		{"errors", "errors_service_test.go would import errors and example.com/app/internal/modules/errors under one name, errors"},
 		{"modules", "it would create internal/modules/modules"},
 		{"services", "it would create internal/modules/services"},
 	}
@@ -64,6 +70,9 @@ func TestNewServiceRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 		{"fwhttp", "cmd/main.go already uses the name fwhttp"},
 		{"aux", "Go won't import package aux"},
 		{"go-to", "its package name goto is a Go keyword"},
+		{"t", `t_service_test.go would declare t, which hides its import of "example.com/app/internal/services/t"`},
+		{"service", `service_service_test.go would declare service, which hides its import of "example.com/app/internal/services/service"`},
+		{"testing", "testing_service_test.go would import testing and example.com/app/internal/services/testing under one name, testing"},
 		{"services", "it would create internal/services/services"},
 	}
 	for _, tt := range tests {
@@ -118,6 +127,50 @@ func TestMainNamesComeFromBothMainTemplates(t *testing.T) {
 	} {
 		if !reserved[name] {
 			t.Errorf("mainNames() is missing %q", name)
+		}
+	}
+}
+
+func TestDeclaredNamesCoversEveryScope(t *testing.T) {
+	source := `package user
+
+import "context"
+
+type Entity struct{ Field string }
+
+var Package, other = 1, 2
+
+func (receiver *Entity) Method(param string) (result int) {
+	local := 1
+	var declared int
+	for key, value := range []int{} {
+		_, _ = key, value
+	}
+	switch typed := any(local).(type) {
+	default:
+		_ = typed
+	}
+	callback := func(argument int) {}
+	_, _, _ = declared, callback, context.Background
+	return
+}
+`
+	file, err := parser.ParseFile(token.NewFileSet(), "user.go", source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := declaredNames(file)
+	for _, name := range []string{
+		"Entity", "Package", "other", "Method", "receiver", "param", "result", "local",
+		"declared", "key", "value", "typed", "callback", "argument",
+	} {
+		if !got[name] {
+			t.Errorf("declaredNames() is missing %q", name)
+		}
+	}
+	for _, name := range []string{"Field", "context", "_"} {
+		if got[name] {
+			t.Errorf("declaredNames() includes %q", name)
 		}
 	}
 }

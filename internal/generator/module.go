@@ -128,6 +128,7 @@ func moduleTemplates(transport, router string) []moduleTemplate {
 		{"_service.go", moduleServiceTmpl},
 		{"_repository.go", moduleRepositoryTmpl},
 		{"_repository_memory.go", moduleMemoryRepositoryTmpl},
+		{"_service_test.go", moduleServiceTestTmpl},
 	}
 	if transport != ModuleTransportNone {
 		templates = append(templates, transportTemplate(transport, router))
@@ -174,6 +175,9 @@ func checkModuleFiles(input string, data moduleData) error {
 			return err
 		}
 		if err := checkGenerated(files); err != nil {
+			return fmt.Errorf("invalid name %q: %w", input, err)
+		}
+		if err := checkHiddenImports(files); err != nil {
 			return fmt.Errorf("invalid name %q: %w", input, err)
 		}
 	}
@@ -258,6 +262,43 @@ func (s *service) Create(ctx context.Context, entity *{{ .Pascal }}) error {
 // GetByID returns the {{ .Kebab }} with the given ID, or ErrNotFound.
 func (s *service) GetByID(ctx context.Context, id string) (*{{ .Pascal }}, error) {
 	return s.repo.FindByID(ctx, id)
+}
+`
+
+var moduleServiceTestTmpl = `package {{ .Package }}_test
+
+import (
+	"errors"
+	"testing"
+
+	"{{ .ModulePath }}/internal/modules/{{ .Package }}"
+)
+
+func TestServiceCreatesAndGets{{ .Pascal }}(t *testing.T) {
+	service := {{ .Package }}.NewService({{ .Package }}.NewMemoryRepository())
+
+	created := &{{ .Package }}.{{ .Pascal }}{}
+	if err := service.Create(t.Context(), created); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if created.ID == "" {
+		t.Fatal("Create() set no ID")
+	}
+	got, err := service.GetByID(t.Context(), created.ID)
+	if err != nil {
+		t.Fatalf("GetByID(%q) error = %v", created.ID, err)
+	}
+	if got.ID != created.ID {
+		t.Errorf("GetByID(%q) returned ID %q", created.ID, got.ID)
+	}
+}
+
+func TestServiceReportsUnknown{{ .Pascal }}(t *testing.T) {
+	service := {{ .Package }}.NewService({{ .Package }}.NewMemoryRepository())
+
+	if _, err := service.GetByID(t.Context(), "unknown"); !errors.Is(err, {{ .Package }}.ErrNotFound) {
+		t.Fatalf("GetByID(unknown) error = %v, want %v", err, {{ .Package }}.ErrNotFound)
+	}
 }
 `
 

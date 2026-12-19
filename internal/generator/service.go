@@ -8,10 +8,12 @@ import (
 
 type serviceData struct {
 	names
+	ModulePath string
 }
 
-// NewService generates a standalone application service package. It renders
-// and checks the file before it writes it, and prints what it did to w.
+// NewService generates a standalone application service package and its
+// test. It renders and checks both files before it writes either, and prints
+// what it did to w.
 func NewService(w io.Writer, name, modPath string) (err error) {
 	n, err := parseName(name)
 	if err != nil {
@@ -25,12 +27,22 @@ func NewService(w io.Writer, name, modPath string) (err error) {
 	}
 
 	base := filepath.Join("internal", "services", n.Package)
-	file, err := render(filepath.Join(base, n.Package+"_service.go"), serviceTmpl, serviceData{names: n})
-	if err != nil {
-		return err
+	data := serviceData{names: n, ModulePath: modPath}
+	var files []renderedFile
+	for _, template := range []moduleTemplate{
+		{"_service.go", serviceTmpl},
+		{"_service_test.go", serviceTestTmpl},
+	} {
+		file, err := render(filepath.Join(base, n.Package+template.suffix), template.tmpl, data)
+		if err != nil {
+			return err
+		}
+		files = append(files, file)
 	}
-	files := []renderedFile{file}
 	if err := checkGenerated(files); err != nil {
+		return fmt.Errorf("invalid name %q: %w", name, err)
+	}
+	if err := checkHiddenImports(files); err != nil {
 		return fmt.Errorf("invalid name %q: %w", name, err)
 	}
 
@@ -87,4 +99,27 @@ func (*service) Health(context.Context) error { return nil }
 
 // Close releases resources owned by the service.
 func (*service) Close() error { return nil }
+`
+
+var serviceTestTmpl = `package {{ .Package }}_test
+
+import (
+	"testing"
+
+	"{{ .ModulePath }}/internal/services/{{ .Package }}"
+)
+
+func TestService(t *testing.T) {
+	service := {{ .Package }}.New()
+
+	if got := service.Name(); got != {{ .Package }}.Name {
+		t.Errorf("Name() = %q, want %q", got, {{ .Package }}.Name)
+	}
+	if err := service.Health(t.Context()); err != nil {
+		t.Errorf("Health() error = %v", err)
+	}
+	if err := service.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
+	}
+}
 `
