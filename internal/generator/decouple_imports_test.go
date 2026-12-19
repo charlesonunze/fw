@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -98,7 +99,7 @@ func TestDecoupleReportsRemainingSourceImports(t *testing.T) {
 				cfg.Transport = ModuleTransportNone
 			}
 			for _, name := range []string{"order", "user"} {
-				if err := NewModule(name, "example.com/app", cfg); err != nil {
+				if err := NewModule(io.Discard, name, "example.com/app", cfg); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -172,7 +173,7 @@ import (
 func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatal(err)
 	}
 	writeDecoupleAssetFixture(t)

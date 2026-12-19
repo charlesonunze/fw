@@ -1,8 +1,10 @@
 package generator
 
 import (
+	"bytes"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +15,7 @@ import (
 func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -105,7 +107,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 func TestNewModuleCreatesTransportlessModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	if err := NewModule("worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+	if err := NewModule(io.Discard, "worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -147,7 +149,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	}
 	t.Chdir(t.TempDir())
 
-	if err := NewModule("user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -196,7 +198,7 @@ func TestNewModuleRollsBackGRPCModuleWhenProtoExists(t *testing.T) {
 	protoPath := filepath.Join("proto", "user.proto")
 	writeFixture(t, protoPath, "existing")
 
-	err := NewModule("user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
+	err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("NewModule() error = %v, want existing proto error", err)
 	}
@@ -216,7 +218,7 @@ func TestNewModuleGRPCChecksToolsBeforeCreatingFiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 
-	err := NewModule("user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
+	err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
 	if err == nil || !strings.Contains(err.Error(), "missing protobuf tools") {
 		t.Fatalf("NewModule() error = %v, want missing tools error", err)
 	}
@@ -257,10 +259,10 @@ func TestModuleTransportValidation(t *testing.T) {
 func TestNewModuleRejectsExistingModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("first NewModule() error = %v", err)
 	}
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
 		t.Fatal("second NewModule() error = nil, want existing module error")
 	}
 }
@@ -269,21 +271,21 @@ func TestNewModuleRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 	workspace := t.TempDir()
 	t.Chdir(workspace)
 
-	if err := NewModule("../user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
+	if err := NewModule(io.Discard, "../user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
 		t.Fatal("NewModule() error = nil, want invalid module name error")
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("module directories created for invalid name; stat error = %v", err)
 	}
 
-	if err := NewModule("user", "example.com/app\nreplace evil.invalid => /tmp", ModuleConfig{Router: routerChi}); err == nil {
+	if err := NewModule(io.Discard, "user", "example.com/app\nreplace evil.invalid => /tmp", ModuleConfig{Router: routerChi}); err == nil {
 		t.Fatal("NewModule() error = nil, want invalid module path error")
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("module directories created for invalid module path; stat error = %v", err)
 	}
 
-	if err := NewModule("user", "example.com/app", ModuleConfig{Transport: "graphql"}); err == nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: "graphql"}); err == nil {
 		t.Fatal("NewModule() error = nil, want invalid transport error")
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
@@ -296,13 +298,11 @@ func TestNewModuleDerivesEveryNameFromMultiWordInput(t *testing.T) {
 		t.Run(input, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 
-			var generateErr error
-			output := captureStdout(t, func() {
-				generateErr = NewModule(input, "example.com/app", ModuleConfig{Router: routerChi})
-			})
-			if generateErr != nil {
-				t.Fatalf("NewModule(%q) error = %v", input, generateErr)
+			var buffer bytes.Buffer
+			if err := NewModule(&buffer, input, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+				t.Fatalf("NewModule(%q) error = %v", input, err)
 			}
+			output := buffer.String()
 			for _, want := range []string{
 				`Module "order-item" created at ` + filepath.Join("internal", "modules", "orderitem"),
 				"package orderitem, type OrderItem, route /order-item",

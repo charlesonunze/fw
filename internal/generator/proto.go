@@ -3,6 +3,7 @@ package generator
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,7 @@ type protoData struct {
 
 // NewProto scaffolds a .proto file for an existing module and generates its
 // Go code. The module's const Name supplies the words of its type names.
-func NewProto(name, modPath string) (err error) {
+func NewProto(w io.Writer, name, modPath string) (err error) {
 	n, err := parseName(name)
 	if err != nil {
 		return err
@@ -25,16 +26,9 @@ func NewProto(name, modPath string) (err error) {
 		return err
 	}
 
-	protoFile := filepath.Join("proto", n.Package+".proto")
-	pbOut := filepath.Join(moduleDir(n), "pb")
-
-	if err := validateLocalDirectoryPath(filepath.Dir(protoFile)); err != nil {
+	protoFile, pbOut := protoPaths(n)
+	if err := checkProtoFileAbsent(protoFile); err != nil {
 		return err
-	}
-	if _, err := os.Lstat(protoFile); err == nil {
-		return fmt.Errorf("proto file %q already exists", protoFile)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect proto file %q: %w", protoFile, err)
 	}
 	n, err = moduleNames(name)
 	if err != nil {
@@ -43,32 +37,68 @@ func NewProto(name, modPath string) (err error) {
 	if err := checkProtoTools(); err != nil {
 		return err
 	}
-	data := protoData{names: n, ModulePath: modPath}
+	proto, err := renderProto(protoFile, protoData{names: n, ModulePath: modPath})
+	if err != nil {
+		return err
+	}
+	if err := writeProto(w, proto, pbOut); err != nil {
+		return err
+	}
 
-	fmt.Printf("  create %s\n", protoFile)
-	if err = writeTemplate(protoFile, protoFileTmpl, data); err != nil {
+	fmt.Fprintf(w, "\nProto file created at %s\n", protoFile)
+	fmt.Fprintf(w, "Generated Go code will be at %s/\n", pbOut)
+	return nil
+}
+
+// protoPaths returns where a module's proto file and its Go code go.
+func protoPaths(n names) (protoFile, pbOut string) {
+	return filepath.Join("proto", n.Package+".proto"), filepath.Join(moduleDir(n), "pb")
+}
+
+// renderProto renders a module's proto file after checking that it doesn't
+// exist yet.
+func renderProto(protoFile string, data protoData) (renderedFile, error) {
+	if err := checkProtoFileAbsent(protoFile); err != nil {
+		return renderedFile{}, err
+	}
+	return render(protoFile, protoFileTmpl, data)
+}
+
+func checkProtoFileAbsent(protoFile string) error {
+	if err := validateLocalDirectoryPath(filepath.Dir(protoFile)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(protoFile); err == nil {
+		return fmt.Errorf("proto file %q already exists", protoFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect proto file %q: %w", protoFile, err)
+	}
+	return nil
+}
+
+// writeProto writes a rendered proto file and generates its Go code. If
+// either step fails, it removes the proto file again.
+func writeProto(w io.Writer, proto renderedFile, pbOut string) (err error) {
+	fmt.Fprintf(w, "  create %s\n", proto.path)
+	if err := writeFileExclusive(proto.path, proto.content, 0o644); err != nil {
 		return err
 	}
 	defer func() {
 		if err == nil {
 			return
 		}
-		if removeErr := os.Remove(protoFile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, fmt.Errorf("remove incomplete proto file %s: %w", protoFile, removeErr))
+		if removeErr := os.Remove(proto.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove incomplete proto file %s: %w", proto.path, removeErr))
 		}
 	}()
-
-	if err = runProtoc(protoFile, pbOut); err != nil {
-		return fmt.Errorf("generate Go code from %s: %w", protoFile, err)
+	if err := runProtoc(w, proto.path, pbOut); err != nil {
+		return fmt.Errorf("generate Go code from %s: %w", proto.path, err)
 	}
-
-	fmt.Printf("\nProto file created at %s\n", protoFile)
-	fmt.Printf("Generated Go code will be at %s/\n", pbOut)
 	return nil
 }
 
 // GenerateProto runs protoc on all .proto files found under proto/.
-func GenerateProto() error {
+func GenerateProto(w io.Writer) error {
 	if err := validateLocalDirectoryPath("proto"); err != nil {
 		return err
 	}
@@ -107,15 +137,15 @@ func GenerateProto() error {
 
 	for _, target := range targets {
 		pbOut := filepath.Join("internal", "modules", target.name, "pb")
-		fmt.Printf("  gen    %s → %s/\n", target.file, pbOut)
-		if err := runProtoc(target.file, pbOut); err != nil {
+		fmt.Fprintf(w, "  gen    %s → %s/\n", target.file, pbOut)
+		if err := runProtoc(w, target.file, pbOut); err != nil {
 			return fmt.Errorf("protoc failed for %s: %w", target.file, err)
 		}
 	}
 	return nil
 }
 
-func runProtoc(protoFile, pbOut string) (err error) {
+func runProtoc(w io.Writer, protoFile, pbOut string) (err error) {
 	if err := validateLocalDirectoryPath(pbOut); err != nil {
 		return err
 	}
@@ -142,7 +172,7 @@ func runProtoc(protoFile, pbOut string) (err error) {
 		"-I", "proto",
 		filepath.Base(protoFile),
 	)
-	cmd.Stdout = os.Stdout
+	cmd.Stdout = w
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("run protoc: %w", err)

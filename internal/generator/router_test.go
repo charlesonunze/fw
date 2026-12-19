@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,13 +37,13 @@ func TestResolveRouter(t *testing.T) {
 
 func TestMissingRouterDoesNotCreateModule(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := NewModule("user", "example.com/app", ModuleConfig{}); err == nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{}); err == nil {
 		t.Fatal("HTTP generation silently selected a router")
 	}
 	if _, err := os.Stat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("generation wrote files: %v", err)
 	}
-	if err := NewModule("worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+	if err := NewModule(io.Discard, "worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
 		t.Fatal(err)
 	}
 }

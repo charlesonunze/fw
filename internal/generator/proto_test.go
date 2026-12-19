@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +25,7 @@ func TestCheckProtoToolsReportsMissingTools(t *testing.T) {
 func TestNewProtoRequiresModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	err := NewProto("user", "example.com/app")
+	err := NewProto(io.Discard, "user", "example.com/app")
 	if err == nil {
 		t.Fatal("NewProto() error = nil, want missing module error")
 	}
@@ -37,7 +38,7 @@ func TestNewProtoRejectsUnsafeInputBeforeCheckingTools(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 
-	if err := NewProto("../user", "example.com/app"); err == nil {
+	if err := NewProto(io.Discard, "../user", "example.com/app"); err == nil {
 		t.Fatal("NewProto() error = nil, want invalid module name error")
 	}
 	if _, err := os.Lstat("proto"); !os.IsNotExist(err) {
@@ -50,7 +51,7 @@ func TestGenerateProtoValidatesAllFilesBeforeCheckingTools(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	writeFixture(t, filepath.Join("proto", "User.proto"), `syntax = "proto3";`)
 
-	err := GenerateProto()
+	err := GenerateProto(io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "invalid proto filename") {
 		t.Fatalf("GenerateProto() error = %v, want invalid filename error", err)
 	}
@@ -82,10 +83,10 @@ func TestNewProtoGeneratesPrefixedFiles(t *testing.T) {
 	}
 	t.Chdir(t.TempDir())
 
-	if err := NewModule("user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
-	if err := NewProto("user", "example.com/app"); err != nil {
+	if err := NewProto(io.Discard, "user", "example.com/app"); err != nil {
 		t.Fatalf("NewProto() error = %v", err)
 	}
 

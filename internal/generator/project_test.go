@@ -3,6 +3,7 @@ package generator
 import (
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,10 +94,10 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 
 			t.Chdir(filepath.Join(workspace, project))
 			assertDevelopmentFiles(t, ".")
-			if err := NewService("mailer", "example.com/"+project); err != nil {
+			if err := NewService(io.Discard, "mailer", "example.com/"+project); err != nil {
 				t.Fatalf("NewService() error = %v", err)
 			}
-			if err := NewModule("user", "example.com/"+project, ModuleConfig{}); err != nil {
+			if err := NewModule(io.Discard, "user", "example.com/"+project, ModuleConfig{}); err != nil {
 				t.Fatalf("NewModule() error = %v", err)
 			}
 			writeNativeRouteTest(t, ".", "example.com/"+project+"/internal/modules/user", router)
@@ -213,7 +214,7 @@ func TestGeneratedAlternativeModuleTransportsCompile(t *testing.T) {
 			}
 
 			t.Chdir(filepath.Join(workspace, project))
-			if err := NewModule("user", modulePath, ModuleConfig{Transport: transport}); err != nil {
+			if err := NewModule(io.Discard, "user", modulePath, ModuleConfig{Transport: transport}); err != nil {
 				t.Fatalf("NewModule() error = %v", err)
 			}
 			if err := runGo(".", "mod", "tidy"); err != nil {

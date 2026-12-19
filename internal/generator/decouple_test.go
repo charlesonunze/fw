@@ -3,6 +3,7 @@ package generator
 import (
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -163,7 +164,7 @@ func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 func TestDecoupleModuleRejectsTransportNotImplementedByModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -262,7 +263,7 @@ const documentation = "example.com/app/internal/modules/order/pb"
 func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -280,7 +281,7 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -400,7 +401,7 @@ func TestDecoupledFlatModuleCompiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
@@ -450,7 +451,7 @@ func TestDecoupledGRPCModuleNeedsNoRouterAdapter(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 	writeFixture(t, filepath.Join("internal", "modules", "user", "user_grpc.go"), `package user

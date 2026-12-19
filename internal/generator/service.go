@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 )
 
@@ -9,8 +10,9 @@ type serviceData struct {
 	names
 }
 
-// NewService generates a standalone application service package.
-func NewService(name, modPath string) (err error) {
+// NewService generates a standalone application service package. It renders
+// and checks the file before it writes it, and prints what it did to w.
+func NewService(w io.Writer, name, modPath string) (err error) {
 	n, err := parseName(name)
 	if err != nil {
 		return err
@@ -18,10 +20,20 @@ func NewService(name, modPath string) (err error) {
 	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
-
-	data := serviceData{names: n}
+	if err := checkNewName(name, n, modPath, kindService); err != nil {
+		return err
+	}
 
 	base := filepath.Join("internal", "services", n.Package)
+	file, err := render(filepath.Join(base, n.Package+"_service.go"), serviceTmpl, serviceData{names: n})
+	if err != nil {
+		return err
+	}
+	files := []renderedFile{file}
+	if err := checkGenerated(name, files); err != nil {
+		return err
+	}
+
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
 		return err
 	}
@@ -29,20 +41,17 @@ func NewService(name, modPath string) (err error) {
 		return err
 	}
 	defer cleanupGeneratedDir(base, &err)
-
-	path := filepath.Join(base, n.Package+"_service.go")
-	fmt.Printf("  create %s\n", path)
-	if err = writeTemplate(path, serviceTmpl, data); err != nil {
+	if err = writeRendered(w, files); err != nil {
 		return err
 	}
 
-	fmt.Printf("\nService %q created at %s\n", n.Kebab, base)
-	fmt.Printf("  package %s\n\n", n.Package)
-	fmt.Printf("Register it in cmd/main.go:\n\n")
-	fmt.Printf("  import \"%s/internal/services/%s\"\n\n", modPath, n.Package)
-	fmt.Printf("  %sService := %s.New()\n", n.Camel, n.Package)
-	fmt.Printf("  if err := app.RegisterService(%sService, fw.As[%s.Service]()); err != nil {\n", n.Camel, n.Package)
-	fmt.Printf("    log.Fatal(err)\n  }\n\n")
+	fmt.Fprintf(w, "\nService %q created at %s\n", n.Kebab, base)
+	fmt.Fprintf(w, "  package %s\n\n", n.Package)
+	fmt.Fprintf(w, "Register it in cmd/main.go:\n\n")
+	fmt.Fprintf(w, "  import \"%s/internal/services/%s\"\n\n", modPath, n.Package)
+	fmt.Fprintf(w, "  %sService := %s.New()\n", n.Camel, n.Package)
+	fmt.Fprintf(w, "  if err := app.RegisterService(%sService, fw.As[%s.Service]()); err != nil {\n", n.Camel, n.Package)
+	fmt.Fprintf(w, "    log.Fatal(err)\n  }\n\n")
 
 	return nil
 }

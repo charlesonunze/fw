@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"bytes"
 	"go/parser"
 	"go/token"
 	"io"
@@ -13,13 +14,11 @@ import (
 func TestNewServiceCreatesPrefixedApplicationService(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	var generateErr error
-	output := captureStdout(t, func() {
-		generateErr = NewService("mailer", "example.com/app")
-	})
-	if generateErr != nil {
-		t.Fatalf("NewService() error = %v", generateErr)
+	var buffer bytes.Buffer
+	if err := NewService(&buffer, "mailer", "example.com/app"); err != nil {
+		t.Fatalf("NewService() error = %v", err)
 	}
+	output := buffer.String()
 	if want := "app.RegisterService(mailerService, fw.As[mailer.Service]())"; !strings.Contains(output, want) {
 		t.Fatalf("NewService() output missing %q:\n%s", want, output)
 	}
@@ -84,10 +83,10 @@ func captureStdout(t *testing.T, run func()) string {
 func TestNewServiceRejectsExistingService(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	if err := NewService("mailer", "example.com/app"); err != nil {
+	if err := NewService(io.Discard, "mailer", "example.com/app"); err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	if err := NewService("mailer", "example.com/app"); err == nil {
+	if err := NewService(io.Discard, "mailer", "example.com/app"); err == nil {
 		t.Fatal("second NewService() error = nil, want existing service error")
 	}
 }
@@ -96,14 +95,14 @@ func TestNewServiceRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 	workspace := t.TempDir()
 	t.Chdir(workspace)
 
-	if err := NewService("../mailer", "example.com/app"); err == nil {
+	if err := NewService(io.Discard, "../mailer", "example.com/app"); err == nil {
 		t.Fatal("NewService() error = nil, want invalid service name error")
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("service directories created for invalid name; stat error = %v", err)
 	}
 
-	if err := NewService("mailer", "example.com/app\nreplace evil.invalid => /tmp"); err == nil {
+	if err := NewService(io.Discard, "mailer", "example.com/app\nreplace evil.invalid => /tmp"); err == nil {
 		t.Fatal("NewService() error = nil, want invalid module path error")
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
@@ -114,13 +113,11 @@ func TestNewServiceRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 func TestNewServiceDerivesEveryNameFromMultiWordInput(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	var generateErr error
-	output := captureStdout(t, func() {
-		generateErr = NewService("rate-limiter", "example.com/app")
-	})
-	if generateErr != nil {
-		t.Fatalf("NewService() error = %v", generateErr)
+	var buffer bytes.Buffer
+	if err := NewService(&buffer, "rate-limiter", "example.com/app"); err != nil {
+		t.Fatalf("NewService() error = %v", err)
 	}
+	output := buffer.String()
 	for _, want := range []string{
 		`Service "rate-limiter" created at ` + filepath.Join("internal", "services", "ratelimiter"),
 		`import "example.com/app/internal/services/ratelimiter"`,

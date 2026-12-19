@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"path/filepath"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 			}
 			t.Chdir(t.TempDir())
 			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule("user", "example.com/app", ModuleConfig{
+			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{
 				Transport: tt.transport, Router: tt.router,
 			}); err != nil {
 				t.Fatal(err)

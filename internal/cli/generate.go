@@ -34,7 +34,7 @@ Supported transports are http, grpc, and none. HTTP is the default.`,
 			if err != nil {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
 			}
-			return generator.NewModule(args[0], modPath, config)
+			return generator.NewModule(cmd.OutOrStdout(), args[0], modPath, config)
 		},
 	}
 	cmd.Flags().StringVar(&config.Router, "router", "", "HTTP router: chi or gin (defaults to .fw.json)")
@@ -56,7 +56,7 @@ ratelimiter and the service name "rate-limiter".`,
 			if err != nil {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
 			}
-			return generator.NewService(args[0], modPath)
+			return generator.NewService(cmd.OutOrStdout(), args[0], modPath)
 		},
 	}
 }
@@ -70,14 +70,14 @@ Without arguments: regenerates Go code for all .proto files under proto/.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				return generator.GenerateProto()
+				return generator.GenerateProto(cmd.OutOrStdout())
 			}
 
 			modPath, err := generator.DetectModulePath(".")
 			if err != nil {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
 			}
-			return generator.NewProto(args[0], modPath)
+			return generator.NewProto(cmd.OutOrStdout(), args[0], modPath)
 		},
 	}
 }

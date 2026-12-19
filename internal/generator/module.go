@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 )
 
@@ -27,8 +28,9 @@ type moduleData struct {
 	Router     string
 }
 
-// NewModule generates a flat, self-contained module package.
-func NewModule(name, modPath string, config ModuleConfig) (err error) {
+// NewModule generates a flat, self-contained module package. It renders and
+// checks every file before it writes any, and prints what it did to w.
+func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err error) {
 	n, err := parseName(name)
 	if err != nil {
 		return err
@@ -52,12 +54,29 @@ func NewModule(name, modPath string, config ModuleConfig) (err error) {
 			return err
 		}
 	}
+	if err := checkNewName(name, n, modPath, kindModule); err != nil {
+		return err
+	}
 
 	data := moduleData{
 		names:      n,
 		ModulePath: modPath,
 		Transport:  transport,
 		Router:     router,
+	}
+	if err := checkModuleFiles(name, data); err != nil {
+		return err
+	}
+	files, err := renderModuleFiles(data, moduleTemplates(transport, router))
+	if err != nil {
+		return err
+	}
+	var proto renderedFile
+	protoFile, pbOut := protoPaths(n)
+	if transport == ModuleTransportGRPC {
+		if proto, err = renderProto(protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
+			return err
+		}
 	}
 
 	base := moduleDir(n)
@@ -68,18 +87,46 @@ func NewModule(name, modPath string, config ModuleConfig) (err error) {
 		return err
 	}
 	defer cleanupGeneratedDir(base, &err)
-
-	type moduleFile struct {
-		path string
-		tmpl string
+	if err = writeRendered(w, files); err != nil {
+		return err
 	}
-	prefix := filepath.Join(base, n.Package)
-	files := []moduleFile{
-		{prefix + "_module.go", moduleWiringTmpl},
-		{prefix + "_model.go", moduleModelTmpl},
-		{prefix + "_service.go", moduleServiceTmpl},
-		{prefix + "_repository.go", moduleRepositoryTmpl},
-		{prefix + "_repository_memory.go", moduleMemoryRepositoryTmpl},
+	if transport == ModuleTransportGRPC {
+		if err = writeProto(w, proto, pbOut); err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintf(w, "\nModule %q created at %s\n", n.Kebab, base)
+	fmt.Fprintf(w, "  package %s, type %s", n.Package, n.Pascal)
+	if transport == ModuleTransportHTTP {
+		fmt.Fprintf(w, ", route /%s", n.Kebab)
+	}
+	fmt.Fprintf(w, "\n\nDon't forget to register it in cmd/main.go:\n\n")
+	fmt.Fprintf(w, "  import \"%s/internal/modules/%s\"\n\n", modPath, n.Package)
+	fmt.Fprintf(w, "  app.RegisterModules(\n    %s.New(),\n  )\n\n", n.Package)
+	if transport == ModuleTransportGRPC {
+		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
+		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+	}
+
+	return nil
+}
+
+// moduleTemplate is one file of a module: its name after the package prefix,
+// and its template.
+type moduleTemplate struct {
+	suffix string
+	tmpl   string
+}
+
+// moduleTemplates lists the files of a module with the given transport.
+func moduleTemplates(transport, router string) []moduleTemplate {
+	templates := []moduleTemplate{
+		{"_module.go", moduleWiringTmpl},
+		{"_model.go", moduleModelTmpl},
+		{"_service.go", moduleServiceTmpl},
+		{"_repository.go", moduleRepositoryTmpl},
+		{"_repository_memory.go", moduleMemoryRepositoryTmpl},
 	}
 	switch transport {
 	case ModuleTransportHTTP:
@@ -87,36 +134,43 @@ func NewModule(name, modPath string, config ModuleConfig) (err error) {
 		if router == routerGin {
 			tmpl = moduleGinHTTPTmpl
 		}
-		files = append(files, moduleFile{prefix + "_http.go", tmpl})
+		templates = append(templates, moduleTemplate{"_http.go", tmpl})
 	case ModuleTransportGRPC:
-		files = append(files, moduleFile{prefix + "_grpc.go", moduleGRPCTmpl})
+		templates = append(templates, moduleTemplate{"_grpc.go", moduleGRPCTmpl})
 	}
+	return templates
+}
 
-	for _, file := range files {
-		fmt.Printf("  create %s\n", file.path)
-		if err = writeTemplate(file.path, file.tmpl, data); err != nil {
+// renderModuleFiles renders a module's files in memory.
+func renderModuleFiles(data moduleData, templates []moduleTemplate) ([]renderedFile, error) {
+	prefix := filepath.Join(moduleDir(data.names), data.Package)
+	files := make([]renderedFile, 0, len(templates))
+	for _, t := range templates {
+		file, err := render(prefix+t.suffix, t.tmpl, data)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return files, nil
+}
+
+// checkModuleFiles checks the files of a module that has every transport, for
+// both routers, so a name that works for one transport can't break when the
+// module gains another.
+func checkModuleFiles(input string, data moduleData) error {
+	for _, router := range []string{routerChi, routerGin} {
+		all := data
+		all.Transport, all.Router = ModuleTransportHTTP, router
+		templates := append(moduleTemplates(ModuleTransportHTTP, router), moduleTemplate{"_grpc.go", moduleGRPCTmpl})
+		files, err := renderModuleFiles(all, templates)
+		if err != nil {
+			return err
+		}
+		if err := checkGenerated(input, files); err != nil {
 			return err
 		}
 	}
-	if transport == ModuleTransportGRPC {
-		if err = NewProto(name, modPath); err != nil {
-			return err
-		}
-	}
-
-	fmt.Printf("\nModule %q created at %s\n", n.Kebab, base)
-	fmt.Printf("  package %s, type %s", n.Package, n.Pascal)
-	if transport == ModuleTransportHTTP {
-		fmt.Printf(", route /%s", n.Kebab)
-	}
-	fmt.Printf("\n\nDon't forget to register it in cmd/main.go:\n\n")
-	fmt.Printf("  import \"%s/internal/modules/%s\"\n\n", modPath, n.Package)
-	fmt.Printf("  app.RegisterModules(\n    %s.New(),\n  )\n\n", n.Package)
-	if transport == ModuleTransportGRPC {
-		fmt.Printf("Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
-		fmt.Printf("Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
-	}
-
 	return nil
 }
 
