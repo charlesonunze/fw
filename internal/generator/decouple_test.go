@@ -26,7 +26,7 @@ func TestDecoupleMainTemplateUsesSelectedTransport(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "main.go")
 			data := decoupleData{
-				Name: "user", ModuleName: "user-service", Port: ":8081",
+				names: names{Package: "user", Kebab: "user"}, ModuleName: "user-service", Port: ":8081",
 				Router: routerChi, Transport: tt.transport,
 			}
 			if err := writeTemplate(path, decoupleCmdTmpl, data); err != nil {
@@ -400,21 +400,37 @@ func TestDecoupledFlatModuleCompiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+	if err := NewModule("order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
-	output := filepath.Join("microservices", "user")
+	// The module's package has lost its word boundaries; decouple reads them
+	// back from const Name, and an empty output means microservices/<name>.
 	if err := DecoupleModule(
-		"user",
+		"orderitem",
 		"example.com/app",
-		output,
+		"",
 		":8081",
 		"http",
 		routerChi,
 		frameworkRoot(t),
 	); err != nil {
 		t.Fatalf("DecoupleModule() error = %v", err)
+	}
+	output := filepath.Join("microservices", "order-item")
+	for file, want := range map[string]string{
+		"go.mod":                        "module order-item-service",
+		filepath.Join("cmd", "main.go"): `orderitem "order-item-service/internal"`,
+		"Dockerfile":                    `ENTRYPOINT ["/bin/order-item"]`,
+		filepath.Join("internal", "orderitem_module.go"): `const Name fw.ModuleName = "order-item"`,
+	} {
+		content, err := os.ReadFile(filepath.Join(output, file))
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error = %v", file, err)
+		}
+		if !strings.Contains(string(content), want) {
+			t.Errorf("%s missing %q:\n%s", file, want, content)
+		}
 	}
 	assertPortableLocalReplacements(t, output, routerChi, frameworkRoot(t))
 	assertDevelopmentFiles(t, output)

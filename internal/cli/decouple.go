@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/charlesonunze/fw/internal/generator"
@@ -31,12 +30,7 @@ func newDecoupleCommand() *cobra.Command {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
 			}
 
-			outputPath := output
-			if outputPath == "" {
-				outputPath = filepath.Join("microservices", moduleName)
-			}
-
-			return generator.DecoupleModule(moduleName, modPath, outputPath, port, transport, router, localFW)
+			return generator.DecoupleModule(moduleName, modPath, output, port, transport, router, localFW)
 		},
 	}
 	cmd.Flags().StringVar(&output, "output", "", "Output path for the new service (default: ./microservices/<module>)")

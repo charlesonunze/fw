@@ -3,7 +3,6 @@ package generator
 import (
 	"errors"
 	"fmt"
-	"go/token"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,37 +11,7 @@ import (
 	"golang.org/x/mod/module"
 )
 
-const (
-	maxModuleNameLength  = 64
-	maxProjectNameLength = 100
-)
-
-func validateModuleName(name string) error {
-	if name == "" || len(name) > maxModuleNameLength {
-		return fmt.Errorf("invalid module name %q: use 1-%d lowercase ASCII characters", name, maxModuleNameLength)
-	}
-	if token.Lookup(name).IsKeyword() {
-		return fmt.Errorf("invalid module name %q: Go keywords are not allowed", name)
-	}
-	for i := range len(name) {
-		character := name[i]
-		if i == 0 {
-			if character < 'a' || character > 'z' {
-				return fmt.Errorf("invalid module name %q: the first character must be a lowercase ASCII letter", name)
-			}
-			continue
-		}
-		if (character < 'a' || character > 'z') &&
-			(character < '0' || character > '9') &&
-			character != '_' {
-			return fmt.Errorf("invalid module name %q: use lowercase ASCII letters, digits, and underscores", name)
-		}
-	}
-	if name[len(name)-1] == '_' {
-		return fmt.Errorf("invalid module name %q: the final character must be a letter or digit", name)
-	}
-	return nil
-}
+const maxProjectNameLength = 100
 
 func validateProjectName(name string) error {
 	if name == "" || len(name) > maxProjectNameLength {

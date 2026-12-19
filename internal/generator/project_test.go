@@ -154,7 +154,7 @@ func TestNativeUserRoute(t *testing.T) {
 	{{- end }}
 	if err := adapter.RegisterModules([]fw.Module{module}); err != nil { t.Fatal(err) }
 	recorder := httptest.NewRecorder()
-	adapter.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/users/"+entity.ID, nil))
+	adapter.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/user/"+entity.ID, nil))
 	if recorder.Code != http.StatusOK { t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body) }
 	var got user.User
 	if err := json.NewDecoder(recorder.Body).Decode(&got); err != nil { t.Fatal(err) }

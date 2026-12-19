@@ -110,3 +110,36 @@ func TestNewServiceRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 		t.Fatalf("service directories created for invalid module path; stat error = %v", err)
 	}
 }
+
+func TestNewServiceDerivesEveryNameFromMultiWordInput(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	var generateErr error
+	output := captureStdout(t, func() {
+		generateErr = NewService("rate-limiter", "example.com/app")
+	})
+	if generateErr != nil {
+		t.Fatalf("NewService() error = %v", generateErr)
+	}
+	for _, want := range []string{
+		`Service "rate-limiter" created at ` + filepath.Join("internal", "services", "ratelimiter"),
+		`import "example.com/app/internal/services/ratelimiter"`,
+		"rateLimiterService := ratelimiter.New()",
+		"app.RegisterService(rateLimiterService, fw.As[ratelimiter.Service]())",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("NewService() output missing %q:\n%s", want, output)
+		}
+	}
+
+	path := filepath.Join("internal", "services", "ratelimiter", "ratelimiter_service.go")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", path, err)
+	}
+	for _, declaration := range []string{"package ratelimiter", `func (*service) Name() string { return "rate-limiter" }`} {
+		if !strings.Contains(string(content), declaration) {
+			t.Errorf("generated service missing %q:\n%s", declaration, content)
+		}
+	}
+}

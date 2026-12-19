@@ -290,3 +290,64 @@ func TestNewModuleRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 		t.Fatalf("module directories created for invalid transport; stat error = %v", err)
 	}
 }
+
+func TestNewModuleDerivesEveryNameFromMultiWordInput(t *testing.T) {
+	for _, input := range []string{"order-item", "order_item"} {
+		t.Run(input, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+
+			var generateErr error
+			output := captureStdout(t, func() {
+				generateErr = NewModule(input, "example.com/app", ModuleConfig{Router: routerChi})
+			})
+			if generateErr != nil {
+				t.Fatalf("NewModule(%q) error = %v", input, generateErr)
+			}
+			for _, want := range []string{
+				`Module "order-item" created at ` + filepath.Join("internal", "modules", "orderitem"),
+				"package orderitem, type OrderItem, route /order-item",
+				`import "example.com/app/internal/modules/orderitem"`,
+				"orderitem.New(),",
+			} {
+				if !strings.Contains(output, want) {
+					t.Errorf("NewModule(%q) output missing %q:\n%s", input, want, output)
+				}
+			}
+
+			base := filepath.Join("internal", "modules", "orderitem")
+			entries, err := os.ReadDir(base)
+			if err != nil {
+				t.Fatalf("ReadDir(%q) error = %v", base, err)
+			}
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), "orderitem_") {
+					t.Errorf("generated file %q without the package prefix", entry.Name())
+				}
+				path := filepath.Join(base, entry.Name())
+				file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.PackageClauseOnly)
+				if err != nil {
+					t.Fatalf("ParseFile(%q) error = %v", path, err)
+				}
+				if file.Name.Name != "orderitem" {
+					t.Errorf("package in %q = %q, want orderitem", path, file.Name.Name)
+				}
+			}
+
+			for file, declarations := range map[string][]string{
+				"orderitem_module.go": {`const Name fw.ModuleName = "order-item"`, `r.Route("/order-item", func(r chi.Router) {`},
+				"orderitem_model.go":  {"type OrderItem struct"},
+				"orderitem_http.go":   {`"order-item not found"`},
+			} {
+				content, err := os.ReadFile(filepath.Join(base, file))
+				if err != nil {
+					t.Fatalf("ReadFile(%q) error = %v", file, err)
+				}
+				for _, declaration := range declarations {
+					if !strings.Contains(string(content), declaration) {
+						t.Errorf("%s missing %q:\n%s", file, declaration, content)
+					}
+				}
+			}
+		})
+	}
+}

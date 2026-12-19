@@ -6,21 +6,22 @@ import (
 )
 
 type serviceData struct {
-	Name string
+	names
 }
 
 // NewService generates a standalone application service package.
 func NewService(name, modPath string) (err error) {
-	if err := validateModuleName(name); err != nil {
+	n, err := parseName(name)
+	if err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
 
-	data := serviceData{Name: name}
+	data := serviceData{names: n}
 
-	base := filepath.Join("internal", "services", name)
+	base := filepath.Join("internal", "services", n.Package)
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
 		return err
 	}
@@ -29,23 +30,24 @@ func NewService(name, modPath string) (err error) {
 	}
 	defer cleanupGeneratedDir(base, &err)
 
-	path := filepath.Join(base, name+"_service.go")
+	path := filepath.Join(base, n.Package+"_service.go")
 	fmt.Printf("  create %s\n", path)
 	if err = writeTemplate(path, serviceTmpl, data); err != nil {
 		return err
 	}
 
-	fmt.Printf("\nService %q created at %s\n", name, base)
+	fmt.Printf("\nService %q created at %s\n", n.Kebab, base)
+	fmt.Printf("  package %s\n\n", n.Package)
 	fmt.Printf("Register it in cmd/main.go:\n\n")
-	fmt.Printf("  import \"%s/internal/services/%s\"\n\n", modPath, name)
-	fmt.Printf("  %sService := %s.New()\n", name, name)
-	fmt.Printf("  if err := app.RegisterService(%sService, fw.As[%s.Service]()); err != nil {\n", name, name)
+	fmt.Printf("  import \"%s/internal/services/%s\"\n\n", modPath, n.Package)
+	fmt.Printf("  %sService := %s.New()\n", n.Camel, n.Package)
+	fmt.Printf("  if err := app.RegisterService(%sService, fw.As[%s.Service]()); err != nil {\n", n.Camel, n.Package)
 	fmt.Printf("    log.Fatal(err)\n  }\n\n")
 
 	return nil
 }
 
-var serviceTmpl = `package {{ .Name }}
+var serviceTmpl = `package {{ .Package }}
 
 import (
 	"context"
@@ -53,20 +55,20 @@ import (
 	"github.com/charlesonunze/fw"
 )
 
-// Service is the application-wide {{ .Name }} service contract.
+// Service is the application-wide {{ .Kebab }} service contract.
 type Service interface {
 	fw.Service
 }
 
 type service struct{}
 
-// New creates a {{ .Name }} service.
+// New creates a {{ .Kebab }} service.
 func New() Service {
 	return &service{}
 }
 
 // Name returns the service's operational identity.
-func (*service) Name() string { return "{{ .Name }}" }
+func (*service) Name() string { return "{{ .Kebab }}" }
 
 // Health reports whether the service is ready.
 func (*service) Health(context.Context) error { return nil }

@@ -7,9 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"text/template"
-	"unicode"
 
 	"golang.org/x/mod/modfile"
 )
@@ -110,26 +108,6 @@ func cleanupGeneratedDir(path string, result *error) {
 	if err := os.RemoveAll(path); err != nil {
 		*result = errors.Join(*result, fmt.Errorf("remove incomplete output %s: %w", path, err))
 	}
-}
-
-// pascal converts a snake_case or lowercase string to PascalCase.
-// e.g. "user" -> "User", "order_item" -> "OrderItem"
-func pascal(s string) string {
-	parts := strings.FieldsFunc(s, func(r rune) bool {
-		return r == '_' || r == '-'
-	})
-
-	var result strings.Builder
-	for _, part := range parts {
-		if len(part) == 0 {
-			continue
-		}
-		runes := []rune(part)
-		runes[0] = unicode.ToUpper(runes[0])
-		result.WriteString(string(runes))
-	}
-
-	return result.String()
 }
 
 // DetectModulePath reads the go.mod file in the given directory

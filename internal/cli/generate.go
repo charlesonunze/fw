@@ -24,6 +24,9 @@ func newModuleCommand() *cobra.Command {
 		Short: "Generate a flat, self-contained module with consistently prefixed files",
 		Long: `Generate a flat, self-contained module with consistently prefixed files.
 
+Name it with lowercase words separated by hyphens. order-item gives package
+orderitem, type OrderItem, route /order-item and const Name "order-item".
+
 Supported transports are http, grpc, and none. HTTP is the default.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -43,7 +46,11 @@ func newServiceCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "service <name>",
 		Short: "Generate a standalone application service",
-		Args:  cobra.ExactArgs(1),
+		Long: `Generate a standalone application service.
+
+Name it with lowercase words separated by hyphens. rate-limiter gives package
+ratelimiter and the service name "rate-limiter".`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			modPath, err := generator.DetectModulePath(".")
 			if err != nil {

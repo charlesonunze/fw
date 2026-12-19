@@ -10,28 +10,23 @@ import (
 )
 
 type protoData struct {
-	Name       string // e.g. "inventory"
-	Pascal     string // e.g. "Inventory"
+	names
 	ModulePath string // e.g. "github.com/you/myapp"
 }
 
-// NewProto scaffolds a .proto file for a module and generates its Go code.
+// NewProto scaffolds a .proto file for an existing module and generates its
+// Go code. The module's const Name supplies the words of its type names.
 func NewProto(name, modPath string) (err error) {
-	if err := validateModuleName(name); err != nil {
+	n, err := parseName(name)
+	if err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
 
-	data := protoData{
-		Name:       name,
-		Pascal:     pascal(name),
-		ModulePath: modPath,
-	}
-
-	protoFile := filepath.Join("proto", name+".proto")
-	pbOut := filepath.Join("internal", "modules", name, "pb")
+	protoFile := filepath.Join("proto", n.Package+".proto")
+	pbOut := filepath.Join(moduleDir(n), "pb")
 
 	if err := validateLocalDirectoryPath(filepath.Dir(protoFile)); err != nil {
 		return err
@@ -41,16 +36,14 @@ func NewProto(name, modPath string) (err error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect proto file %q: %w", protoFile, err)
 	}
-	moduleDir := filepath.Join("internal", "modules", name)
-	if err := validateLocalDirectoryPath(moduleDir); err != nil {
+	n, err = moduleNames(name)
+	if err != nil {
 		return err
-	}
-	if info, err := os.Lstat(moduleDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("module %q not found at %s: run 'fw generate module %s' first", name, moduleDir, name)
 	}
 	if err := checkProtoTools(); err != nil {
 		return err
 	}
+	data := protoData{names: n, ModulePath: modPath}
 
 	fmt.Printf("  create %s\n", protoFile)
 	if err = writeTemplate(protoFile, protoFileTmpl, data); err != nil {
@@ -100,8 +93,8 @@ func GenerateProto() error {
 			return fmt.Errorf("refuse to generate from non-regular proto file %q", file)
 		}
 		name := stripExt(filepath.Base(file))
-		if err := validateModuleName(name); err != nil {
-			return fmt.Errorf("invalid proto filename %q: %w", file, err)
+		if !isPackageName(name) {
+			return fmt.Errorf("invalid proto filename %q: name it after its module's package, such as orderitem.proto", file)
 		}
 		if err := validateLocalDirectoryPath(filepath.Join("internal", "modules", name, "pb")); err != nil {
 			return err
@@ -201,11 +194,11 @@ func stripExt(filename string) string {
 
 var protoFileTmpl = `syntax = "proto3";
 
-package {{ .Name }}.v1;
+package {{ .Package }}.v1;
 
-option go_package = "{{ .ModulePath }}/internal/modules/{{ .Name }}/pb;{{ .Name }}pb";
+option go_package = "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb;{{ .Package }}pb";
 
-// {{ .Pascal }}Service manages {{ .Name }} operations.
+// {{ .Pascal }}Service manages {{ .Kebab }} operations.
 service {{ .Pascal }}Service {
   rpc Get{{ .Pascal }}(Get{{ .Pascal }}Request) returns (Get{{ .Pascal }}Response);
 }
