@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ func TestDecoupleModuleIncludesGeneratedServiceMethods(t *testing.T) {
 			t.Chdir(t.TempDir())
 			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
 			for _, name := range []string{"user", "order"} {
-				if err := NewModule(name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+				if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -151,7 +152,7 @@ func TestDecoupleModuleRejectsSymlinkedAssets(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
 			writeFixture(t, "outside.txt", "do not copy")
@@ -194,7 +195,7 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 			if tt.content != "" {
 				writeFixture(t, "go.mod", tt.content)
 			}
-			if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
 			err := DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")

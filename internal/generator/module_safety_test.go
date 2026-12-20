@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"path/filepath"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 			}
 			t.Chdir(t.TempDir())
 			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule("user", "example.com/app", ModuleConfig{
+			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{
 				Transport: tt.transport, Router: tt.router,
 			}); err != nil {
 				t.Fatal(err)
@@ -60,8 +61,12 @@ const generatedRepositoryTests = `package user
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/charlesonunze/fw"
 )
 
 func TestMemoryRepositoryOwnsCreatedValues(t *testing.T) {
@@ -131,20 +136,57 @@ type resultRepository struct {
 	err error
 }
 
-func (*resultRepository) Create(context.Context, *User) error { return nil }
+func (r *resultRepository) Create(context.Context, *User) error { return r.err }
 func (r *resultRepository) FindByID(context.Context, string) (*User, error) {
 	return r.entity, r.err
+}
+
+// recordingLogger keeps what handlers log at error level.
+type recordingLogger struct {
+	mu sync.Mutex
+	errors []string
+}
+
+func (*recordingLogger) Info(string, ...any) {}
+func (*recordingLogger) Debug(string, ...any) {}
+func (*recordingLogger) Warn(string, ...any) {}
+func (l *recordingLogger) With(...any) fw.Logger { return l }
+func (l *recordingLogger) Error(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, fmt.Sprint(append([]any{msg}, args...)...))
+}
+
+func (l *recordingLogger) logged() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.errors...)
+}
+
+// checkLogged fails unless the logger holds one entry that mentions err, or
+// none when err is nil.
+func checkLogged(t *testing.T, logged []string, err error) {
+	t.Helper()
+	if err == nil {
+		if len(logged) != 0 { t.Fatalf("logged %q, want nothing", logged) }
+		return
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], err.Error()) {
+		t.Fatalf("logged %q, want one entry with %q", logged, err)
+	}
 }
 `
 
 const generatedHTTPTests = `package user
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	{{- if eq .Router "gin" }}
 	"github.com/gin-gonic/gin"
@@ -153,33 +195,46 @@ import (
 	{{- end }}
 )
 
-func TestHTTPHandlerErrors(t *testing.T) {
+// serve sends request through the module's routes, with a service that uses
+// repo, and returns the response and what the handler logged.
+func serve(t *testing.T, repo Repository, request *http.Request) (*httptest.ResponseRecorder, []string) {
+	t.Helper()
+	logger := &recordingLogger{}
+	module := &Module{service: NewService(repo), logger: logger}
+	{{- if eq .Router "gin" }}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	{{- else }}
+	router := chi.NewRouter()
+	{{- end }}
+	module.RegisterRoutes(router)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	return recorder, logger.logged()
+}
+
+func TestHTTPGetByID(t *testing.T) {
 	_, missing := NewMemoryRepository().FindByID(t.Context(), "missing")
+	backend := errors.New("postgres password=private")
+	sameMessage := errors.New("user not found")
 	tests := []struct {
 		name string
 		err error
 		status int
 		message string
+		logged error
 	}{
-		{"success", nil, http.StatusOK, ""},
-		{"not found", missing, http.StatusNotFound, "user not found"},
-		{"wrapped not found", fmt.Errorf("lookup: %w", missing), http.StatusNotFound, "user not found"},
-		{"backend failure", errors.New("postgres password=private"), http.StatusInternalServerError, "internal server error"},
-		{"unrelated same message", errors.New("user not found"), http.StatusInternalServerError, "internal server error"},
+		{"success", nil, http.StatusOK, "", nil},
+		{"not found", missing, http.StatusNotFound, "user not found", nil},
+		{"wrapped not found", fmt.Errorf("lookup: %w", missing), http.StatusNotFound, "user not found", nil},
+		{"backend failure", backend, http.StatusInternalServerError, "internal server error", backend},
+		{"unrelated same message", sameMessage, http.StatusInternalServerError, "internal server error", sameMessage},
+		{"canceled", fmt.Errorf("query: %w", context.Canceled), http.StatusInternalServerError, "internal server error", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := NewHTTPHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}))
-			{{- if eq .Router "gin" }}
-			gin.SetMode(gin.TestMode)
-			router := gin.New()
-			router.GET("/users/:id", handler.GetByID)
-			{{- else }}
-			router := chi.NewRouter()
-			router.Get("/users/{id}", handler.GetByID)
-			{{- end }}
-			recorder := httptest.NewRecorder()
-			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/users/123", nil))
+			repo := &resultRepository{entity: &User{ID: "123"}, err: tt.err}
+			recorder, logged := serve(t, repo, httptest.NewRequest(http.MethodGet, "/user/123", nil))
 			if recorder.Code != tt.status {
 				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tt.status, recorder.Body)
 			}
@@ -187,6 +242,54 @@ func TestHTTPHandlerErrors(t *testing.T) {
 			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil { t.Fatal(err) }
 			if body.Error != tt.message { t.Fatalf("error = %q, want %q", body.Error, tt.message) }
 			if tt.err == nil && body.ID != "123" { t.Fatalf("ID = %q", body.ID) }
+			checkLogged(t, logged, tt.logged)
+		})
+	}
+}
+
+func TestHTTPCreate(t *testing.T) {
+	t.Run("created", func(t *testing.T) {
+		repo := NewMemoryRepository()
+		recorder, logged := serve(t, repo, httptest.NewRequest(http.MethodPost, "/user", strings.NewReader("{}")))
+		if recorder.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusCreated, recorder.Body)
+		}
+		var created User
+		if err := json.Unmarshal(recorder.Body.Bytes(), &created); err != nil { t.Fatal(err) }
+		if _, err := repo.FindByID(t.Context(), created.ID); err != nil {
+			t.Fatalf("created user %q isn't stored: %v", created.ID, err)
+		}
+		checkLogged(t, logged, nil)
+	})
+
+	backend := errors.New("postgres password=private")
+	tests := []struct {
+		name string
+		body string
+		limit int64
+		err error
+		status int
+		message string
+		logged error
+	}{
+		{"invalid JSON", "{", 0, nil, http.StatusBadRequest, "invalid JSON body", nil},
+		{"too large", ` + "`" + `{"id": "` + "`" + ` + strings.Repeat("x", 64) + ` + "`" + `"}` + "`" + `, 16, nil, http.StatusRequestEntityTooLarge, "request body too large", nil},
+		{"backend failure", "{}", 0, backend, http.StatusInternalServerError, "internal server error", backend},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/user", strings.NewReader(tt.body))
+			if tt.limit > 0 {
+				request.Body = http.MaxBytesReader(nil, request.Body, tt.limit)
+			}
+			recorder, logged := serve(t, &resultRepository{err: tt.err}, request)
+			if recorder.Code != tt.status {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tt.status, recorder.Body)
+			}
+			var body struct { Error string }
+			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil { t.Fatal(err) }
+			if body.Error != tt.message { t.Fatalf("error = %q, want %q", body.Error, tt.message) }
+			checkLogged(t, logged, tt.logged)
 		})
 	}
 }
@@ -204,29 +307,34 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestGRPCHandlerErrors(t *testing.T) {
+func TestGRPCGetUser(t *testing.T) {
 	_, missing := NewMemoryRepository().FindByID(t.Context(), "missing")
+	backend := errors.New("postgres password=private")
+	sameMessage := errors.New("user not found")
 	tests := []struct {
 		name string
 		err error
 		code codes.Code
 		message string
+		logged error
 	}{
-		{"success", nil, codes.OK, ""},
-		{"not found", missing, codes.NotFound, "user not found"},
-		{"wrapped not found", fmt.Errorf("lookup: %w", missing), codes.NotFound, "user not found"},
-		{"backend failure", errors.New("postgres password=private"), codes.Internal, "internal server error"},
-		{"unrelated same message", errors.New("user not found"), codes.Internal, "internal server error"},
-		{"canceled", context.Canceled, codes.Canceled, "context canceled"},
-		{"wrapped canceled", fmt.Errorf("private detail: %w", context.Canceled), codes.Canceled, "context canceled"},
-		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded, "context deadline exceeded"},
-		{"wrapped deadline", fmt.Errorf("private detail: %w", context.DeadlineExceeded), codes.DeadlineExceeded, "context deadline exceeded"},
+		{"success", nil, codes.OK, "", nil},
+		{"not found", missing, codes.NotFound, "user not found", nil},
+		{"wrapped not found", fmt.Errorf("lookup: %w", missing), codes.NotFound, "user not found", nil},
+		{"backend failure", backend, codes.Internal, "internal server error", backend},
+		{"unrelated same message", sameMessage, codes.Internal, "internal server error", sameMessage},
+		{"canceled", context.Canceled, codes.Canceled, "context canceled", nil},
+		{"wrapped canceled", fmt.Errorf("private detail: %w", context.Canceled), codes.Canceled, "context canceled", nil},
+		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded, "context deadline exceeded", nil},
+		{"wrapped deadline", fmt.Errorf("private detail: %w", context.DeadlineExceeded), codes.DeadlineExceeded, "context deadline exceeded", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := NewGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}))
+			logger := &recordingLogger{}
+			handler := NewGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}), logger)
 			response, err := handler.GetUser(t.Context(), &userpb.GetUserRequest{Id: "123"})
 			if status.Code(err) != tt.code { t.Fatalf("code = %s, want %s; error=%v", status.Code(err), tt.code, err) }
+			checkLogged(t, logger.logged(), tt.logged)
 			if tt.err == nil {
 				if response.GetId() != "123" { t.Fatalf("ID = %q", response.GetId()) }
 				return
@@ -237,5 +345,23 @@ func TestGRPCHandlerErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGRPCCreateUser(t *testing.T) {
+	repo := NewMemoryRepository()
+	logger := &recordingLogger{}
+	response, err := NewGRPCHandler(NewService(repo), logger).CreateUser(t.Context(), &userpb.CreateUserRequest{})
+	if err != nil { t.Fatal(err) }
+	if _, err := repo.FindByID(t.Context(), response.GetId()); err != nil {
+		t.Fatalf("created user %q isn't stored: %v", response.GetId(), err)
+	}
+	checkLogged(t, logger.logged(), nil)
+
+	backend := errors.New("postgres password=private")
+	handler := NewGRPCHandler(NewService(&resultRepository{err: backend}), logger)
+	if _, err := handler.CreateUser(t.Context(), &userpb.CreateUserRequest{}); status.Code(err) != codes.Internal {
+		t.Fatalf("code = %s, want %s; error=%v", status.Code(err), codes.Internal, err)
+	}
+	checkLogged(t, logger.logged(), backend)
 }
 `

@@ -30,6 +30,12 @@ func TestCommandFlagsAreIndependent(t *testing.T) {
 			defaults: map[string]string{"transport": "http", "router": ""},
 		},
 		{
+			name:     "transport",
+			path:     []string{"generate", "transport"},
+			flags:    []string{"--transport", "grpc", "--router", "gin"},
+			defaults: map[string]string{"transport": "", "router": ""},
+		},
+		{
 			name:     "decouple",
 			path:     []string{"decouple"},
 			flags:    []string{"--output", "standalone", "--port", ":9090", "--transport", "grpc", "--router", "gin", "--local", "../fw"},
@@ -122,6 +128,31 @@ func TestExecuteDoesNotRetainState(t *testing.T) {
 				t.Fatalf("HTTP handler does not import %q:\n%s", want, handler)
 			}
 		})
+	}
+}
+
+func TestGenerateTransport(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeCLIFile(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	writeCLIFile(t, ".fw.json", `{"router":"gin"}`)
+	if err := executeCLI(t, "generate", "module", "order-item", "--transport", "none"); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeCLI(t, "generate", "transport", "order-item"); err == nil || !strings.Contains(err.Error(), `required flag(s) "transport" not set`) {
+		t.Fatalf("Execute() without --transport = %v, want a required flag error", err)
+	}
+	if err := executeCLI(t, "generate", "transport", "order-item", "--transport", "http"); err != nil {
+		t.Fatalf("Execute() = %v", err)
+	}
+	handler, err := os.ReadFile(filepath.Join("internal", "modules", "orderitem", "orderitem_http.go"))
+	if err != nil {
+		t.Fatalf("read added HTTP handler: %v", err)
+	}
+	if !strings.Contains(string(handler), "github.com/gin-gonic/gin") {
+		t.Fatalf("added HTTP handler doesn't use the project's router:\n%s", handler)
+	}
+	if err := executeCLI(t, "generate", "transport", "order-item", "--transport", "http"); err == nil || !strings.Contains(err.Error(), "already has HTTP") {
+		t.Fatalf("second Execute() = %v, want an existing transport error", err)
 	}
 }
 

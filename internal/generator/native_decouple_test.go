@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 			if err := writeRouterMetadata(".", router); err != nil {
 				t.Fatal(err)
 			}
-			if err := NewModule("user", "example.com/app", ModuleConfig{}); err != nil {
+			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{}); err != nil {
 				t.Fatal(err)
 			}
 			writeDecoupleAssetFixture(t)
@@ -43,7 +44,7 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 
 func TestDecoupleRejectsWrongNativeRouterBeforeWriting(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := NewModule("user", "example.com/app", ModuleConfig{Router: routerGin}); err != nil {
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerGin}); err != nil {
 		t.Fatal(err)
 	}
 	err := DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")

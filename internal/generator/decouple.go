@@ -19,9 +19,8 @@ import (
 )
 
 type decoupleData struct {
-	Name        string // e.g. "order"
-	Pascal      string // e.g. "Order"
-	ModuleName  string // e.g. "order-service"
+	names
+	ModuleName  string // e.g. "order-item-service"
 	Port        string // e.g. ":8081"
 	ExposedPort string // e.g. "8081"
 	GoVersion   string // e.g. "1.25.2"
@@ -36,8 +35,9 @@ type clientData struct {
 }
 
 // DecoupleModule generates a new standalone project for the target module.
+// An empty output means microservices/<name>.
 func DecoupleModule(name, modPath, output, port, transport, router, localFWPath string) (err error) {
-	if err := validateModuleName(name); err != nil {
+	if _, err := parseName(name); err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
@@ -67,13 +67,17 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 1. Verify source module exists and supports the selected transport.
-	if _, err := findModuleFile(name); err != nil {
+	n, err := moduleNames(name)
+	if err != nil {
+		return err
+	}
+	if _, err := findModuleFile(n.Package); err != nil {
 		return fmt.Errorf(
 			"module %q not found: expected %s_module.go\nRun 'fw generate module %s' first",
-			name, name, name,
+			name, n.Package, name,
 		)
 	}
-	supported, err := moduleSupportsTransport(name, transport, router)
+	supported, err := moduleSupportsTransport(n.Package, transport, router)
 	if err != nil {
 		return fmt.Errorf("inspect module transport: %w", err)
 	}
@@ -94,13 +98,16 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 2. Guard output path
-	sourceDir := filepath.Join("internal", "modules", name)
+	if output == "" {
+		output = filepath.Join("microservices", n.Kebab)
+	}
+	sourceDir := moduleDir(n)
 	if err := validateOutputPath(output, sourceDir); err != nil {
 		return err
 	}
 
 	// 3. Detect cross-module dependencies
-	deps, err := detectDeps(name, modPath)
+	deps, err := detectDeps(n.Package, modPath)
 	if err != nil {
 		return fmt.Errorf("failed to detect dependencies: %w", err)
 	}
@@ -110,9 +117,8 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		return err
 	}
 	data := decoupleData{
-		Name:        name,
-		Pascal:      pascal(name),
-		ModuleName:  name + "-service",
+		names:       n,
+		ModuleName:  n.Kebab + "-service",
 		Port:        port,
 		ExposedPort: exposedPort,
 		GoVersion:   goVersion,
@@ -125,8 +131,8 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	defer cleanupGeneratedDir(output, &err)
 
 	// 4. Restructure module files into a flat internal/ layout with rewritten imports
-	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", name, output)
-	if err = restructureModule(name, modPath, data.ModuleName, output); err != nil {
+	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", n.Package, output)
+	if err = restructureModule(n.Package, modPath, data.ModuleName, output); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
 	}
 
@@ -140,9 +146,15 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 			fmt.Printf("  warn   could not extract methods for %s: %v\n", dep, err)
 		}
 
+		depNames, err := moduleNames(dep)
+		if err != nil {
+			// A dependency without a usable const Name still gets a client,
+			// named after its package.
+			depNames, _ = parseName(dep)
+		}
 		cd := clientData{
 			DepName:   dep,
-			DepPascal: pascal(dep),
+			DepPascal: depNames.Pascal,
 			Methods:   methods,
 		}
 
@@ -200,7 +212,7 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 7. Print summary
-	fmt.Printf("\nModule %q scaffolded → %s\n\n", name, output)
+	fmt.Printf("\nModule %q scaffolded → %s\n\n", n.Kebab, output)
 	if len(imports) > 0 {
 		fmt.Println("  warn   copied Go files still import source-project packages:")
 		for _, imp := range imports {
@@ -505,8 +517,8 @@ func detectDeps(name, modPath string) ([]string, error) {
 			}
 			remainder := strings.TrimPrefix(importPath, importPrefix)
 			dep, _, _ := strings.Cut(remainder, "/")
-			if err := validateModuleName(dep); err != nil {
-				return fmt.Errorf("invalid module dependency in import %q: %w", importPath, err)
+			if !isPackageName(dep) {
+				return fmt.Errorf("invalid module dependency in import %q: its directory isn't a package name", importPath)
 			}
 			if dep != name && !seen[dep] {
 				seen[dep] = true
@@ -678,7 +690,7 @@ import (
 	{{- else }}
 	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
 	{{- end }}
-	{{ .Name }} "{{ .ModuleName }}/internal"
+	{{ .Package }} "{{ .ModuleName }}/internal"
 )
 
 func main() {
@@ -689,6 +701,11 @@ func main() {
 	{{- if eq .Router "chi" }}
 	router := chi.NewRouter()
 	{{- else }}
+	// Gin starts in debug mode, which prints a warning and every route.
+	// Set GIN_MODE=debug to get that back.
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
 	router := gin.New()
 	{{- end }}
 	httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{
@@ -703,7 +720,7 @@ func main() {
 		Transports: []fw.Transport{grpcTransport},
 	})
 	{{- end }}
-	module := {{ .Name }}.New()
+	module := {{ .Package }}.New()
 	{{- if eq .Transport "http" }}
 	var _ fwrouter.Module = module
 	{{- else }}
@@ -727,13 +744,13 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/{{ .Name }} ./cmd/
+RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/{{ .Kebab }} ./cmd/
 
 FROM alpine:3.20
 WORKDIR /app
-COPY --from=builder /bin/{{ .Name }} /bin/{{ .Name }}
+COPY --from=builder /bin/{{ .Kebab }} /bin/{{ .Kebab }}
 EXPOSE {{ .ExposedPort }}
-ENTRYPOINT ["/bin/{{ .Name }}"]
+ENTRYPOINT ["/bin/{{ .Kebab }}"]
 `
 
 var clientHTTPTmpl = `package {{ .DepName }}

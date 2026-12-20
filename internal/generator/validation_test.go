@@ -7,20 +7,6 @@ import (
 	"testing"
 )
 
-func TestValidateModuleName(t *testing.T) {
-	for _, name := range []string{"user", "order_item", "user2"} {
-		if err := validateModuleName(name); err != nil {
-			t.Errorf("validateModuleName(%q) error = %v", name, err)
-		}
-	}
-
-	for _, name := range []string{"", "User", "../user", "user-name", "user_", "for", "user/service", "usér"} {
-		if err := validateModuleName(name); err == nil {
-			t.Errorf("validateModuleName(%q) error = nil, want validation error", name)
-		}
-	}
-}
-
 func TestValidateProjectName(t *testing.T) {
 	for _, name := range []string{"todo", "todo-api", "todo_api", "todo.api", "app2"} {
 		if err := validateProjectName(name); err != nil {

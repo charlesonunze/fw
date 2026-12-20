@@ -207,6 +207,11 @@ func main() {
 {{- if eq .Router "chi" }}
 	router := chi.NewRouter()
 {{- else }}
+	// Gin starts in debug mode, which prints a warning and every route.
+	// Set GIN_MODE=debug to get that back.
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
 	router := gin.New()
 {{- end }}
 	httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{

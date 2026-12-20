@@ -3,6 +3,7 @@ package generator
 import (
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,6 +56,10 @@ func TestProjectMainTemplateSupportsRouters(t *testing.T) {
 			if !strings.Contains(string(content), tt.wantConfig) {
 				t.Errorf("generated main missing config %q:\n%s", tt.wantConfig, content)
 			}
+			releaseMode := "if os.Getenv(gin.EnvGinMode) == \"\" {\n\t\tgin.SetMode(gin.ReleaseMode)\n\t}\n\trouter := gin.New()"
+			if got := strings.Contains(string(content), releaseMode); got != (tt.router == routerGin) {
+				t.Errorf("generated main sets gin's release mode = %v, want %v:\n%s", got, tt.router == routerGin, content)
+			}
 			if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
 				t.Errorf("generated main is invalid Go: %v\n%s", err, content)
 			}
@@ -93,10 +98,10 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 
 			t.Chdir(filepath.Join(workspace, project))
 			assertDevelopmentFiles(t, ".")
-			if err := NewService("mailer", "example.com/"+project); err != nil {
+			if err := NewService(io.Discard, "mailer", "example.com/"+project); err != nil {
 				t.Fatalf("NewService() error = %v", err)
 			}
-			if err := NewModule("user", "example.com/"+project, ModuleConfig{}); err != nil {
+			if err := NewModule(io.Discard, "user", "example.com/"+project, ModuleConfig{}); err != nil {
 				t.Fatalf("NewModule() error = %v", err)
 			}
 			writeNativeRouteTest(t, ".", "example.com/"+project+"/internal/modules/user", router)
@@ -154,7 +159,7 @@ func TestNativeUserRoute(t *testing.T) {
 	{{- end }}
 	if err := adapter.RegisterModules([]fw.Module{module}); err != nil { t.Fatal(err) }
 	recorder := httptest.NewRecorder()
-	adapter.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/users/"+entity.ID, nil))
+	adapter.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/user/"+entity.ID, nil))
 	if recorder.Code != http.StatusOK { t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body) }
 	var got user.User
 	if err := json.NewDecoder(recorder.Body).Decode(&got); err != nil { t.Fatal(err) }
@@ -213,7 +218,7 @@ func TestGeneratedAlternativeModuleTransportsCompile(t *testing.T) {
 			}
 
 			t.Chdir(filepath.Join(workspace, project))
-			if err := NewModule("user", modulePath, ModuleConfig{Transport: transport}); err != nil {
+			if err := NewModule(io.Discard, "user", modulePath, ModuleConfig{Transport: transport}); err != nil {
 				t.Fatalf("NewModule() error = %v", err)
 			}
 			if err := runGo(".", "mod", "tidy"); err != nil {
