@@ -281,3 +281,29 @@ func TestDecouplePromptsForTheModulePath(t *testing.T) {
 		t.Errorf("go.mod = %q, want the module path from the prompt", goMod)
 	}
 }
+
+func TestUsageIsPrintedOnlyForUsageErrors(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tt := range []struct {
+		args  []string
+		usage bool
+	}{
+		{[]string{"dev"}, false},                                // no go.mod
+		{[]string{"decouple", "user", "--port", "8081"}, false}, // a flag's value, checked when it runs
+		{[]string{"dev", "--bogus"}, true},
+		{[]string{"generate", "module"}, true},
+		{[]string{"generate", "transport", "user"}, true}, // without the required --transport
+	} {
+		cmd := newRootCommand()
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs(tt.args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("fw %s succeeded", strings.Join(tt.args, " "))
+		}
+		if got := strings.Contains(output.String(), "Usage:"); got != tt.usage {
+			t.Errorf("fw %s printed its usage = %v, want %v:\n%s", strings.Join(tt.args, " "), got, tt.usage, output.String())
+		}
+	}
+}
