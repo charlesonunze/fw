@@ -29,6 +29,7 @@ func newDecoupleCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
 			}
+			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
 
 			return generator.DecoupleModule(moduleName, modPath, output, port, transport, router, localFW)
 		},

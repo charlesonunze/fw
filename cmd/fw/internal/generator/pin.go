@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
@@ -77,4 +78,37 @@ func pinGRPCTransport(w io.Writer) error {
 		}
 	}
 	return pinFWModules(w, ".", grpcTransportModule)
+}
+
+// WarnAboutOtherRelease warns when the project in dir requires a fw release
+// with another minor version than the CLI's, since before v1 fw can break
+// compatibility in a minor release, and the code the CLI generates may then
+// not compile. A development build, a project that builds against a local
+// fw, and a directory without a readable go.mod get no warning.
+func WarnAboutOtherRelease(w io.Writer, dir string) {
+	cli := pinnedVersion()
+	if cli == "" {
+		return
+	}
+	path := filepath.Join(dir, "go.mod")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	file, err := modfile.Parse(path, content, nil)
+	if err != nil {
+		return
+	}
+	for _, replace := range file.Replace {
+		if replace.Old.Path == fwImportPath {
+			return
+		}
+	}
+	for _, require := range file.Require {
+		if require.Mod.Path != fwImportPath || semver.MajorMinor(require.Mod.Version) == semver.MajorMinor(cli) {
+			continue
+		}
+		fmt.Fprintf(w, "  warn   this project requires fw %s and this CLI is %s, so the code it generates may not compile\n", require.Mod.Version, cli)
+		fmt.Fprintf(w, "         install the matching CLI: go install github.com/charlesonunze/fw/cmd/fw@%s\n", require.Mod.Version)
+	}
 }

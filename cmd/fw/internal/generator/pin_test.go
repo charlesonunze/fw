@@ -130,3 +130,40 @@ func requirements(t *testing.T, path string) map[string]string {
 	}
 	return versions
 }
+
+func TestWarnAboutOtherRelease(t *testing.T) {
+	const head = "module example.com/app\n\ngo 1.26\n\n"
+	tests := []struct {
+		name  string
+		cli   string
+		goMod string
+		want  string
+	}{
+		{
+			name:  "another minor version",
+			cli:   "v0.7.0",
+			goMod: head + "require github.com/charlesonunze/fw v0.6.2\n",
+			want: "  warn   this project requires fw v0.6.2 and this CLI is v0.7.0, so the code it generates may not compile\n" +
+				"         install the matching CLI: go install github.com/charlesonunze/fw/cmd/fw@v0.6.2\n",
+		},
+		{name: "another patch version", cli: "v0.6.0", goMod: head + "require github.com/charlesonunze/fw v0.6.3\n"},
+		{name: "a local fw", cli: "v0.7.0", goMod: head + "require github.com/charlesonunze/fw v0.0.0\n\nreplace github.com/charlesonunze/fw => ../fw\n"},
+		{name: "a development build", cli: "v0.7.1-0.20261221134826-210d9d9905b6", goMod: head + "require github.com/charlesonunze/fw v0.6.2\n"},
+		{name: "no fw requirement", cli: "v0.7.0", goMod: head},
+		{name: "no go.mod", cli: "v0.7.0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.goMod != "" {
+				writeGoModFixture(t, filepath.Join(dir, "go.mod"), tt.goMod)
+			}
+			setCLIVersion(t, tt.cli)
+			var out bytes.Buffer
+			WarnAboutOtherRelease(&out, dir)
+			if out.String() != tt.want {
+				t.Errorf("WarnAboutOtherRelease() printed %q, want %q", out.String(), tt.want)
+			}
+		})
+	}
+}

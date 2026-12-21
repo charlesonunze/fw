@@ -12,6 +12,9 @@ func newGenerateCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate",
 		Short: "Generate code (modules, services, protos, etc.)",
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
+		},
 	}
 	cmd.AddCommand(newModuleCommand(), newServiceCommand(), newTransportCommand(), newProtoCommand())
 	return cmd
