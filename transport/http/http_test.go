@@ -23,10 +23,9 @@ import (
 func testLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 type testRouter struct {
-	mu               sync.RWMutex
-	routes           map[string]http.HandlerFunc
-	fallback         http.Handler
-	healthRegistered bool
+	mu       sync.RWMutex
+	routes   map[string]http.HandlerFunc
+	fallback http.Handler
 }
 
 func newTestRouter() *testRouter {
@@ -58,11 +57,6 @@ func (r *testRouter) add(method, path string, handler http.HandlerFunc) {
 func (r *testRouter) Get(path string, handler http.HandlerFunc) { r.add(http.MethodGet, path, handler) }
 func (r *testRouter) RegisterModules(modules []fw.Module) error {
 	return RegisterModules(modules, r)
-}
-func (r *testRouter) RegisterHealth(http.HandlerFunc, http.HandlerFunc) {
-	r.mu.Lock()
-	r.healthRegistered = true
-	r.mu.Unlock()
 }
 
 // checkingRouter is a testRouter that implements RouteChecker.
@@ -108,9 +102,6 @@ func TestPrepareUsesDefaultsAndRegistersHTTPModules(t *testing.T) {
 
 	if module.registrations != 1 {
 		t.Fatalf("route registrations = %d, want 1", module.registrations)
-	}
-	if router.healthRegistered {
-		t.Fatal("Prepare called the deprecated Adapter.RegisterHealth")
 	}
 	if transport.Name() != defaultName {
 		t.Fatalf("Name() = %q, want %q", transport.Name(), defaultName)

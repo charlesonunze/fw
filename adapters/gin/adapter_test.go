@@ -113,22 +113,6 @@ func TestRegisterModulesRejectsMismatchBeforeMutatingEngine(t *testing.T) {
 	}
 }
 
-func TestRegisterHealth(t *testing.T) {
-	gingonic.SetMode(gingonic.TestMode)
-	adapter := NewAdapter(gingonic.New())
-	adapter.RegisterHealth(
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
-	)
-	for path, want := range map[string]int{"/health/live": 200, "/health/ready": 503} {
-		response := httptest.NewRecorder()
-		adapter.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		if response.Code != want {
-			t.Errorf("%s = %d, want %d", path, response.Code, want)
-		}
-	}
-}
-
 func TestRegisterModulesRequiresEngine(t *testing.T) {
 	for _, adapter := range []*Adapter{nil, {}, NewAdapter(nil)} {
 		if err := adapter.RegisterModules(nil); err == nil {

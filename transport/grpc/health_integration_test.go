@@ -20,8 +20,7 @@ import (
 // transport serves the health endpoints itself.
 type muxAdapter struct{ *http.ServeMux }
 
-func (muxAdapter) RegisterModules([]fw.Module) error           { return nil }
-func (muxAdapter) RegisterHealth(live, ready http.HandlerFunc) {}
+func (muxAdapter) RegisterModules([]fw.Module) error { return nil }
 
 // readiness is the part of the HTTP readiness body this test reads.
 type readiness struct {

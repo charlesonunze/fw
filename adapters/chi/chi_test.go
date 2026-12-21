@@ -29,7 +29,7 @@ func (*nativeModule) Health(context.Context) error         { return nil }
 func (*nativeModule) Close() error                         { return nil }
 func (m *nativeModule) RegisterRoutes(r chi.Router)        { m.routes(r) }
 
-func TestRegisterNativeModulesAndHealth(t *testing.T) {
+func TestRegisterNativeModules(t *testing.T) {
 	adapter := NewAdapter(chi.NewRouter())
 	module := &nativeModule{routes: func(r chi.Router) {
 		r.Route("/teams/{team}", func(r chi.Router) {
@@ -44,20 +44,10 @@ func TestRegisterNativeModulesAndHealth(t *testing.T) {
 	if err := adapter.RegisterModules([]fw.Module{module}); err != nil {
 		t.Fatal(err)
 	}
-	adapter.RegisterHealth(
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
-	)
-	for path, want := range map[string]int{
-		"/teams/core/users/42": http.StatusNoContent,
-		"/health/live":         http.StatusOK,
-		"/health/ready":        http.StatusServiceUnavailable,
-	} {
-		response := httptest.NewRecorder()
-		adapter.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		if response.Code != want {
-			t.Errorf("%s = %d, want %d", path, response.Code, want)
-		}
+	response := httptest.NewRecorder()
+	adapter.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/teams/core/users/42", nil))
+	if response.Code != http.StatusNoContent {
+		t.Errorf("GET /teams/core/users/42 = %d, want %d", response.Code, http.StatusNoContent)
 	}
 }
 

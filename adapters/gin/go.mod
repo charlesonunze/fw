@@ -7,7 +7,7 @@ toolchain go1.26.12
 replace github.com/charlesonunze/fw => ../../
 
 require (
-	github.com/charlesonunze/fw v0.5.0
+	github.com/charlesonunze/fw v0.6.0
 	github.com/gin-gonic/gin v1.12.0
 )
 

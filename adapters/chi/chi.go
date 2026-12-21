@@ -115,13 +115,4 @@ func (c *Adapter) HasRoute(method, pattern string) bool {
 // errRouteFound ends the route walk in HasRoute.
 var errRouteFound = errors.New("route found")
 
-// RegisterHealth exposes the HTTP transport's health handlers.
-//
-// Deprecated: Since fw v0.5.1 the HTTP transport serves its health endpoints
-// itself and does not call RegisterHealth. It remains for fw v0.5.0.
-func (c *Adapter) RegisterHealth(live, ready http.HandlerFunc) {
-	c.r.Get("/health/live", live)
-	c.r.Get("/health/ready", ready)
-}
-
 var _ fwhttp.Adapter = (*Adapter)(nil)
