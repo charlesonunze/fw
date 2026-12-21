@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
@@ -10,7 +11,7 @@ import (
 )
 
 func newDecoupleCommand() *cobra.Command {
-	var output, port, transport, router, localFW string
+	var cfg generator.DecoupleConfig
 	cmd := &cobra.Command{
 		Use:   "decouple <module>",
 		Short: "Scaffold a standalone service project from a module",
@@ -18,10 +19,10 @@ func newDecoupleCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			moduleName := args[0]
 
-			if !strings.HasPrefix(port, ":") {
+			if !strings.HasPrefix(cfg.Port, ":") {
 				return fmt.Errorf("--port must start with ':', e.g. :8081")
 			}
-			if transport != "http" && transport != "grpc" {
+			if cfg.Transport != "http" && cfg.Transport != "grpc" {
 				return fmt.Errorf("--transport must be 'http' or 'grpc'")
 			}
 
@@ -31,13 +32,31 @@ func newDecoupleCommand() *cobra.Command {
 			}
 			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
 
-			return generator.DecoupleModule(cmd.OutOrStdout(), moduleName, modPath, output, port, transport, router, localFW)
+			if cfg.ModulePath == "" {
+				prompt := fmt.Sprintf("Go module path for the %s service (e.g. %s): ", moduleName, exampleServicePath(modPath, moduleName))
+				if cfg.ModulePath, err = promptModulePath(cmd, prompt); err != nil {
+					return err
+				}
+			}
+			return generator.DecoupleModule(cmd.OutOrStdout(), moduleName, modPath, cfg)
 		},
 	}
-	cmd.Flags().StringVar(&output, "output", "", "Output path for the new service (default: ./microservices/<module>)")
-	cmd.Flags().StringVar(&port, "port", ":8081", "Listen address for the standalone service")
-	cmd.Flags().StringVar(&transport, "transport", "http", "Standalone and dependency client transport: http or grpc")
-	cmd.Flags().StringVar(&router, "router", "", "HTTP router: chi or gin (defaults to .fw.json; must match the source module)")
-	cmd.Flags().StringVar(&localFW, "local", "", "Path to local fw framework (adds replace directives in go.mod)")
+	cmd.Flags().StringVar(&cfg.ModulePath, "module", "", "Go module path of the new service (e.g. github.com/you/order-service)")
+	cmd.Flags().StringVar(&cfg.Output, "output", "", "Output path for the new service (default: ./microservices/<module>)")
+	cmd.Flags().StringVar(&cfg.Port, "port", ":8081", "Listen address for the standalone service")
+	cmd.Flags().StringVar(&cfg.Transport, "transport", "http", "Standalone and dependency client transport: http or grpc")
+	cmd.Flags().StringVar(&cfg.Router, "router", "", "HTTP router: chi or gin (defaults to .fw.json; must match the source module)")
+	cmd.Flags().StringVar(&cfg.LocalFW, "local", "", "Path to local fw framework (adds replace directives in go.mod)")
 	return cmd
+}
+
+// exampleServicePath suggests a module path for a service decoupled from the
+// project at modPath: a sibling of the project, such as
+// github.com/acme/order-service for the order module of github.com/acme/shop.
+func exampleServicePath(modPath, module string) string {
+	parent := path.Dir(modPath)
+	if parent == "." {
+		parent = "github.com/you"
+	}
+	return parent + "/" + module + "-service"
 }

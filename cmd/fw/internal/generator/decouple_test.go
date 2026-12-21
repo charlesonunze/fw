@@ -148,8 +148,31 @@ func (m *Module) RegisterGRPC(string) {}
 	}
 }
 
+func TestDecoupleModuleRequiresAValidModulePath(t *testing.T) {
+	for _, tt := range []struct{ modulePath, want string }{
+		{"", "module path is required"},
+		{"order-service", "invalid Go module path"},
+		{"example.com/order-service\nreplace evil.invalid => /tmp", "invalid Go module path"},
+	} {
+		t.Run(tt.modulePath, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+				t.Fatalf("NewModule() error = %v", err)
+			}
+			err := DecoupleModule(io.Discard, "order", "example.com/app", DecoupleConfig{ModulePath: tt.modulePath, Port: ":8081", Transport: "http", Router: routerChi})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("DecoupleModule() error = %v, want %q", err, tt.want)
+			}
+			if _, err := os.Stat(filepath.Join("microservices", "order")); !os.IsNotExist(err) {
+				t.Fatalf("created output: %v", err)
+			}
+		})
+	}
+}
+
 func TestDecoupleModuleRejectsInvalidTransport(t *testing.T) {
-	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080", "htttp", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080", Transport: "htttp", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "unsupported transport") {
 		t.Fatalf("DecoupleModule() error = %v, want unsupported transport error", err)
 	}
@@ -158,7 +181,7 @@ func TestDecoupleModuleRejectsInvalidTransport(t *testing.T) {
 func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080\nEXPOSE 22", "http", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080\nEXPOSE 22", Transport: "http", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "invalid listen address") {
 		t.Fatalf("DecoupleModule() error = %v, want invalid address error", err)
 	}
@@ -174,7 +197,7 @@ func TestDecoupleModuleRejectsTransportNotImplementedByModule(t *testing.T) {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
-	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":9090", "grpc", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":9090", Transport: "grpc", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "does not implement fwgrpc.Module") {
 		t.Fatalf("DecoupleModule() error = %v, want missing fwgrpc.Module error", err)
 	}
@@ -294,7 +317,7 @@ func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
 	}
 
 	output := filepath.Join("internal", "modules", "user", "standalone")
-	err := DecoupleModule(io.Discard, "user", "example.com/app", output, ":8080", "http", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: output, Port: ":8080", Transport: "http", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "inside source") {
 		t.Fatalf("DecoupleModule() error = %v, want source containment error", err)
 	}
@@ -311,7 +334,7 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
-	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080", "http", routerChi, frameworkRoot(t))
+	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080", Transport: "http", Router: routerChi, LocalFW: frameworkRoot(t)})
 	if err == nil || !strings.Contains(err.Error(), "add local module replacements") {
 		t.Fatalf("DecoupleModule() error = %v, want go mod edit error", err)
 	}
@@ -441,7 +464,7 @@ func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
 	writeFixture(t, filepath.Join("proto", notCopied[2]), proto("google.golang.org/genproto/googleapis/api/annotations;annotations"))
 	writeFixture(t, filepath.Join("proto", notCopied[3]), "syntax = \"proto3\";\n")
 
-	if err := DecoupleModule(io.Discard, "order", "example.com/app", "output", ":8081", "http", routerChi, ""); err != nil {
+	if err := DecoupleModule(io.Discard, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
 		t.Fatalf("DecoupleModule() error = %v", err)
 	}
 	for path, goPackage := range copied {
@@ -449,7 +472,7 @@ func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadFile(%q) error = %v", path, err)
 		}
-		want := proto(strings.Replace(goPackage, "example.com/app/", "order-service/", 1))
+		want := proto(strings.Replace(goPackage, "example.com/app/", "example.com/order-service/", 1))
 		if string(content) != want {
 			t.Errorf("%s = %q, want %q", path, content, want)
 		}
@@ -479,23 +502,14 @@ func TestDecoupledModuleCompiles(t *testing.T) {
 	// The module's package has lost its word boundaries; decouple reads them
 	// back from the type its Service creates, and an empty output means
 	// microservices/<name>.
-	if err := DecoupleModule(
-		io.Discard,
-		"orderitem",
-		"example.com/app",
-		"",
-		":8081",
-		"http",
-		routerChi,
-		frameworkRoot(t),
-	); err != nil {
+	if err := DecoupleModule(io.Discard, "orderitem", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-item-service", Port: ":8081", Transport: "http", Router: routerChi, LocalFW: frameworkRoot(t)}); err != nil {
 		t.Fatalf("DecoupleModule() error = %v", err)
 	}
 	output := filepath.Join("microservices", "order-item")
 	for _, file := range []struct{ path, want string }{
-		{"go.mod", "module order-item-service"},
-		{filepath.Join("cmd", "main.go"), `"order-item-service/internal/modules"`},
-		{modulesFile, `"order-item-service/internal/modules/orderitem"`},
+		{"go.mod", "module example.com/order-item-service\n"},
+		{filepath.Join("cmd", "main.go"), `"example.com/order-item-service/internal/modules"`},
+		{modulesFile, `"example.com/order-item-service/internal/modules/orderitem"`},
 		{modulesFile, "orderitem.New(),"},
 		{"Dockerfile", `ENTRYPOINT ["/bin/order-item"]`},
 		{filepath.Join("internal", "modules", "orderitem", "orderitem_module.go"), `const Name fw.ModuleName = "order-item"`},
@@ -538,16 +552,7 @@ func (m *Module) RegisterGRPC(*grpc.Server) {}
 	writeDecoupleAssetFixture(t)
 
 	output := filepath.Join("microservices", "user-grpc")
-	if err := DecoupleModule(
-		io.Discard,
-		"user",
-		"example.com/app",
-		output,
-		":9090",
-		"grpc",
-		"unused-router",
-		frameworkRoot(t),
-	); err != nil {
+	if err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: output, Port: ":9090", Transport: "grpc", Router: "unused-router", LocalFW: frameworkRoot(t)}); err != nil {
 		t.Fatalf("DecoupleModule() error = %v", err)
 	}
 	assertPortableLocalReplacements(t, output, "", frameworkRoot(t))

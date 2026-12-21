@@ -24,7 +24,7 @@ import (
 
 type decoupleData struct {
 	names
-	ModuleName  string // e.g. "order-item-service"
+	ModuleName  string // the new module path, e.g. "github.com/acme/order-item-service"
 	Port        string // e.g. ":8081"
 	ExposedPort string // e.g. "8081"
 	GoVersion   string // e.g. "1.25.2"
@@ -36,13 +36,30 @@ type clientData struct {
 	Methods   []string // e.g. ["GetUser", "CreateUser"]
 }
 
-// DecoupleModule generates a new standalone project for the target module.
-// An empty output means microservices/<name>.
-func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router, localFWPath string) (err error) {
+// DecoupleConfig says what fw decouple generates.
+type DecoupleConfig struct {
+	ModulePath string // the new service's Go module path
+	Output     string // its directory; empty means microservices/<name>
+	Port       string // its listen address
+	Transport  string // http or grpc
+	Router     string // chi or gin, for HTTP; empty reads .fw.json
+	LocalFW    string // a local fw checkout to build against, if any
+}
+
+// DecoupleModule generates a standalone project for the module name of the
+// project at modPath.
+func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err error) {
+	output, port, transport, router, localFWPath := cfg.Output, cfg.Port, cfg.Transport, cfg.Router, cfg.LocalFW
 	if _, err := parseName(name); err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
+		return err
+	}
+	if cfg.ModulePath == "" {
+		return errors.New("the new service's module path is required: pass --module")
+	}
+	if err := validateModulePath(cfg.ModulePath); err != nil {
 		return err
 	}
 	if transport != "http" && transport != "grpc" {
@@ -114,7 +131,7 @@ func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router,
 	}
 	data := decoupleData{
 		names:       n,
-		ModuleName:  n.Kebab + "-service",
+		ModuleName:  cfg.ModulePath,
 		Port:        port,
 		ExposedPort: exposedPort,
 		GoVersion:   goVersion,
@@ -259,7 +276,7 @@ func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router,
 	}
 	fmt.Fprintf(w, "  %d. cd %s && go mod tidy && go build ./...\n\n", base, output)
 	fmt.Fprintf(w, "  Run standalone:  fw dev\n")
-	fmt.Fprintf(w, "  Build image:     docker build -t %s .\n\n", data.ModuleName)
+	fmt.Fprintf(w, "  Build image:     docker build -t %s-service .\n\n", n.Kebab)
 
 	return nil
 }

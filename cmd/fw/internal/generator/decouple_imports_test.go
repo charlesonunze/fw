@@ -124,7 +124,7 @@ import (
 			writeFixture(t, "internal/database/schema.go", "package database\n")
 
 			var buffer bytes.Buffer
-			if err := DecoupleModule(&buffer, "order", "example.com/app", "output", ":8081", tt.transport, tt.router, ""); err != nil {
+			if err := DecoupleModule(&buffer, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: tt.transport, Router: tt.router}); err != nil {
 				t.Fatal(err)
 			}
 			output := buffer.String()
@@ -153,7 +153,7 @@ import (
 				t.Fatal(err)
 			}
 			for _, want := range []string{
-				"order-service/internal/modules/order/pb",
+				"example.com/order-service/internal/modules/order/pb",
 				"example.com/app/internal/database",
 				"example.com/app/internal/modules/user",
 				"example.com/app/internal/services/postgres",
@@ -177,7 +177,7 @@ func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 	}
 	writeDecoupleAssetFixture(t)
 	var buffer bytes.Buffer
-	if err := DecoupleModule(&buffer, "user", "example.com/app", "output", ":8081", "http", routerChi, ""); err != nil {
+	if err := DecoupleModule(&buffer, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
 		t.Fatal(err)
 	}
 	output := buffer.String()
