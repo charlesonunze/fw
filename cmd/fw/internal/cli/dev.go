@@ -40,7 +40,12 @@ func newDevCommand() *cobra.Command {
 				cmd.Printf("  create %s\n", hotreload.ConfigFile)
 			}
 
-			airArgs := append([]string{"-c", hotreload.ConfigFile}, args...)
+			// Air reads its own flags up to --, and passes what follows to
+			// the app.
+			airArgs := []string{"-c", hotreload.ConfigFile}
+			if len(args) > 0 {
+				airArgs = append(append(airArgs, "--"), args...)
+			}
 			airCmd := exec.CommandContext(cmd.Context(), airPath, airArgs...)
 			airCmd.Stdin = cmd.InOrStdin()
 			airCmd.Stdout = cmd.OutOrStdout()
