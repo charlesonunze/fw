@@ -6,10 +6,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"unicode"
 )
 
 // maxNameLength bounds module and service names.
@@ -18,7 +19,8 @@ const maxNameLength = 64
 // names holds every form of a module or service name. The fields are
 // exported only because text/template can't read unexported ones.
 type names struct {
-	Package string // "orderitem": package, directory, file prefix, proto package
+	Package string // "orderitem": package, file prefix, proto package
+	Dir     string // "orderitem": directory, which a module's own code can name differently
 	Pascal  string // "OrderItem": exported identifiers
 	Kebab   string // "order-item": const Name, routes, messages and comments
 	Camel   string // "orderItem": variables in the printed wiring lines
@@ -66,6 +68,7 @@ func parseName(input string) (names, error) {
 		Kebab:   strings.Join(words, "-"),
 		Camel:   words[0] + pascalWords(words[1:]),
 	}
+	n.Dir = n.Package
 	if token.IsKeyword(n.Package) {
 		return names{}, fmt.Errorf("invalid name %q: its package name %s is a Go keyword", input, n.Package)
 	}
@@ -84,108 +87,160 @@ func pascalWords(words []string) string {
 	return result.String()
 }
 
-// isPackageName reports whether name is already in package form, as a module
-// directory or proto file name must be.
-func isPackageName(name string) bool {
-	n, err := parseName(name)
-	return err == nil && n.Package == name
-}
-
 // moduleDir returns the directory of the module named n.
 func moduleDir(n names) string {
-	return filepath.Join("internal", "modules", n.Package)
+	return filepath.Join("internal", "modules", n.Dir)
 }
 
-// moduleNames finds the existing module that input names and reads its words
-// back from the module's const Name. A package name has lost the boundaries
-// between words, so this is what keeps orderitem's type OrderItem, which code
-// generated for the module later has to match.
-func moduleNames(input string) (names, error) {
+// existingModule finds the module that input names and reads its names
+// from its code. Input is the module's directory, or a name whose package
+// form or underscore form is the directory, so order-item finds orderitem,
+// and order_item from an older fw.
+func existingModule(input string) (names, error) {
 	n, err := parseName(input)
 	if err != nil {
 		return names{}, err
 	}
-	dir := moduleDir(n)
-	if err := validateLocalDirectoryPath(dir); err != nil {
-		return names{}, err
-	}
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		old := filepath.Join("internal", "modules", strings.ReplaceAll(n.Kebab, "-", "_"))
-		if old != dir {
-			if info, err := os.Lstat(old); err == nil && info.IsDir() {
-				return names{}, fmt.Errorf(
-					"module directory %s was made by an older fw: rename the directory, its package and its file prefixes to %s, then run this again",
-					old, n.Package,
-				)
-			}
-		}
-		return names{}, fmt.Errorf("module %q not found at %s: run 'fw generate module %s' first", input, dir, input)
-	}
-	if err != nil {
-		return names{}, fmt.Errorf("inspect module directory %s: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return names{}, fmt.Errorf("module path %s is not a directory", dir)
-	}
-
-	value, err := readConstName(dir)
-	if errors.Is(err, errNoConstName) {
-		return names{}, fmt.Errorf("module %s declares no const Name: add const Name fw.ModuleName = %q", dir, n.Kebab)
-	}
-	if err != nil {
-		return names{}, err
-	}
-	declared, err := parseName(value)
-	if err != nil {
-		return names{}, fmt.Errorf("const Name in %s: %w", dir, err)
-	}
-	if declared.Package != n.Package {
-		return names{}, fmt.Errorf("const Name %q in %s doesn't match its package %s", value, dir, n.Package)
-	}
-	return declared, nil
-}
-
-var errNoConstName = errors.New("no const Name")
-
-// readConstName returns the string value of the package-level const Name
-// declared in dir's Go files, skipping tests.
-func readConstName(dir string) (string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", fmt.Errorf("read module directory %s: %w", dir, err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+	var found []string
+	seen := map[string]bool{}
+	for _, dir := range []string{input, n.Package, strings.ReplaceAll(n.Kebab, "-", "_"), n.Kebab} {
+		if seen[dir] {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		if !entry.Type().IsRegular() {
-			return "", fmt.Errorf("refuse to inspect non-regular Go file %s", path)
+		seen[dir] = true
+		path := filepath.Join("internal", "modules", dir)
+		if err := validateLocalDirectoryPath(path); err != nil {
+			return names{}, err
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			return "", fmt.Errorf("parse %s: %w", path, err)
+			return names{}, fmt.Errorf("inspect module directory %s: %w", path, err)
 		}
-		for _, decl := range file.Decls {
-			general, ok := decl.(*ast.GenDecl)
-			if !ok || general.Tok != token.CONST {
+		if !info.IsDir() {
+			continue
+		}
+		if dir == input {
+			return readModule(dir)
+		}
+		found = append(found, dir)
+	}
+	switch len(found) {
+	case 0:
+		return names{}, fmt.Errorf("module %q not found at %s: run 'fw generate module %s' first", input, moduleDir(n), input)
+	case 1:
+		return readModule(found[0])
+	default:
+		return names{}, fmt.Errorf("module %q could be any of %s: give its directory's name", input, strings.Join(found, ", "))
+	}
+}
+
+// readModule reads the names of the module in internal/modules/<dir> from
+// its code. The package comes from its package clause, and the type from
+// the Create method of its Service interface, which is what generated
+// files use. A module without that method gets a type named after its
+// package.
+func readModule(dir string) (names, error) {
+	path := filepath.Join("internal", "modules", dir)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return names{}, fmt.Errorf("read module directory %s: %w", path, err)
+	}
+	var pkg, entity string
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		filePath := filepath.Join(path, entry.Name())
+		if !entry.Type().IsRegular() {
+			return names{}, fmt.Errorf("refuse to inspect non-regular Go file %s", filePath)
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), filePath, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return names{}, fmt.Errorf("parse %s: %w", filePath, err)
+		}
+		if pkg == "" {
+			pkg = file.Name.Name
+		}
+		if file.Name.Name == pkg && entity == "" {
+			entity = createdType(file)
+		}
+	}
+	if pkg == "" {
+		return names{}, fmt.Errorf("module %s has no Go files", path)
+	}
+
+	var words []string
+	switch {
+	case entity != "":
+		words = typeWords(entity)
+	default:
+		if n, err := parseName(pkg); err == nil {
+			entity, words = n.Pascal, strings.Split(n.Kebab, "-")
+		} else {
+			entity, words = strings.ToUpper(pkg[:1])+pkg[1:], []string{strings.ToLower(pkg)}
+		}
+	}
+	return names{
+		Package: pkg,
+		Dir:     dir,
+		Pascal:  entity,
+		Kebab:   strings.Join(words, "-"),
+		Camel:   words[0] + pascalWords(words[1:]),
+	}, nil
+}
+
+// createdType returns the type that a file's Service interface creates: the
+// type of the parameter its Create method takes after the context.
+func createdType(file *ast.File) string {
+	for _, decl := range file.Decls {
+		general, ok := decl.(*ast.GenDecl)
+		if !ok || general.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range general.Specs {
+			typeSpec := spec.(*ast.TypeSpec)
+			service, ok := typeSpec.Type.(*ast.InterfaceType)
+			if !ok || typeSpec.Name.Name != "Service" {
 				continue
 			}
-			for _, spec := range general.Specs {
-				value := spec.(*ast.ValueSpec)
-				for i, ident := range value.Names {
-					if ident.Name != "Name" || i >= len(value.Values) {
-						continue
+			for _, method := range service.Methods.List {
+				function, ok := method.Type.(*ast.FuncType)
+				if !ok || len(method.Names) != 1 || method.Names[0].Name != "Create" {
+					continue
+				}
+				for _, parameter := range function.Params.List {
+					reference, ok := referenceType(parameter.Type)
+					if ok && reference.pointerDepth <= 1 && types.Universe.Lookup(reference.name) == nil {
+						return reference.name
 					}
-					literal, ok := value.Values[i].(*ast.BasicLit)
-					if !ok || literal.Kind != token.STRING {
-						return "", fmt.Errorf("const Name in %s must be a string literal", path)
-					}
-					return strconv.Unquote(literal.Value)
 				}
 			}
 		}
 	}
-	return "", errNoConstName
+	return ""
+}
+
+// typeWords splits a type name into lowercase words. A word starts at an
+// upper-case letter that follows a lower-case letter or a digit, or that
+// ends an initialism: OrderItem gives order and item, HTTPClient gives http
+// and client, and S3Bucket gives s3 and bucket.
+func typeWords(name string) []string {
+	runes := []rune(name)
+	var words []string
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		if !unicode.IsUpper(runes[i]) {
+			continue
+		}
+		previous := runes[i-1]
+		endsInitialism := unicode.IsUpper(previous) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+		if unicode.IsLower(previous) || unicode.IsDigit(previous) || endsInitialism {
+			words = append(words, strings.ToLower(string(runes[start:i])))
+			start = i
+		}
+	}
+	return append(words, strings.ToLower(string(runes[start:])))
 }

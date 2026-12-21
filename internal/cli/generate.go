@@ -93,16 +93,16 @@ func newProtoCommand() *cobra.Command {
 		Short: "Scaffold a .proto file for a module and generate Go code via protoc",
 		Long: `With a module name: creates proto/<package>/v1/<package>.proto, where buf
 expects it, and generates its Go code in the module's pb directory.
-Without arguments: regenerates Go code for every proto/<package>/v1/<package>.proto.`,
+Without arguments: regenerates Go code for every .proto file under proto/
+whose go_package is in this project, where its go_package says.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				return generator.GenerateProto(cmd.OutOrStdout())
-			}
-
 			modPath, err := generator.DetectModulePath(".")
 			if err != nil {
 				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+			}
+			if len(args) == 0 {
+				return generator.GenerateProto(cmd.OutOrStdout(), modPath)
 			}
 			return generator.NewProto(cmd.OutOrStdout(), args[0], modPath)
 		},

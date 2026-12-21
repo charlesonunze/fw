@@ -56,6 +56,11 @@ func TestProjectMainTemplateSupportsRouters(t *testing.T) {
 			if !strings.Contains(string(content), tt.wantConfig) {
 				t.Errorf("generated main missing config %q:\n%s", tt.wantConfig, content)
 			}
+			for _, want := range []string{`"example.com/app/internal/modules"`, "app.RegisterModules(modules.All()...)"} {
+				if !strings.Contains(string(content), want) {
+					t.Errorf("generated main doesn't register the modules file's modules; missing %q:\n%s", want, content)
+				}
+			}
 			releaseMode := "if os.Getenv(gin.EnvGinMode) == \"\" {\n\t\tgin.SetMode(gin.ReleaseMode)\n\t}\n\trouter := gin.New()"
 			if got := strings.Contains(string(content), releaseMode); got != (tt.router == routerGin) {
 				t.Errorf("generated main sets gin's release mode = %v, want %v:\n%s", got, tt.router == routerGin, content)
@@ -95,6 +100,10 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 				t.Fatalf("NewProject() error = %v", err)
 			}
 			assertPortableLocalReplacements(t, project, router, root)
+			modules, err := os.ReadFile(filepath.Join(project, modulesFile))
+			if err != nil || string(modules) != modulesFileContent {
+				t.Fatalf("NewProject() wrote %s = %q (error %v), want the modules file template", modulesFile, modules, err)
+			}
 
 			t.Chdir(filepath.Join(workspace, project))
 			assertDevelopmentFiles(t, ".")

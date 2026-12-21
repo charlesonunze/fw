@@ -56,6 +56,11 @@ func NewProject(name, modulePath, router, localFWPath string) (err error) {
 	if err = writeTemplate(mainPath, projectMainTmpl, data); err != nil {
 		return err
 	}
+	modulesPath := filepath.Join(name, modulesFile)
+	fmt.Printf("  create %s\n", modulesPath)
+	if err = writeFileExclusive(modulesPath, []byte(modulesFileContent), 0o644); err != nil {
+		return err
+	}
 	if err = writeDevelopmentFiles(name); err != nil {
 		return err
 	}
@@ -198,6 +203,8 @@ import (
 	fwrouter "github.com/charlesonunze/fw/adapters/gin"
 	"github.com/gin-gonic/gin"
 {{- end }}
+
+	"{{ .ModulePath }}/internal/modules"
 )
 
 func main() {
@@ -221,10 +228,8 @@ func main() {
 		Transports: []fw.Transport{httpTransport},
 	})
 
-	// Register your modules here:
-	// app.RegisterModules(
-	// 	user.New(),
-	// )
+	// fw generate module adds each new module to modules.All.
+	app.RegisterModules(modules.All()...)
 
 	if err := app.Start(ctx); err != nil {
 		log.Fatal(err)

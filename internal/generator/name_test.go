@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +35,7 @@ func TestParseNameDerivesEveryForm(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseName(%q) error = %v", tt.input, err)
 			}
+			tt.want.Dir = tt.want.Package
 			if got != tt.want {
 				t.Fatalf("parseName(%q) = %+v, want %+v", tt.input, got, tt.want)
 			}
@@ -69,31 +71,75 @@ func TestParseNameRejectsInvalidInput(t *testing.T) {
 	}
 }
 
-func TestModuleNamesReadsWordsFromConstName(t *testing.T) {
+func TestExistingModuleReadsNamesFromCode(t *testing.T) {
+	const service = `package %s
+
+import "context"
+
+type Service interface {
+	Create(ctx context.Context, entity *%s) error
+}
+`
 	tests := []struct {
-		name, source string
+		name   string
+		files  map[string]string
+		inputs []string
+		want   names
 	}{
-		{"typed", "package orderitem\n\nconst Name fw.ModuleName = \"order-item\"\n"},
-		{"block", "package orderitem\n\nconst (\n\tVersion = 1\n\tName = \"order-item\"\n)\n"},
+		{
+			name:   "made by fw",
+			files:  map[string]string{"orderitem/orderitem_service.go": fmt.Sprintf(service, "orderitem", "OrderItem")},
+			inputs: []string{"orderitem", "order-item", "order_item"},
+			want:   names{Package: "orderitem", Dir: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
+		},
+		{
+			name:   "made by fw v0.5",
+			files:  map[string]string{"order_item/order_item_module.go": fmt.Sprintf(service, "order_item", "OrderItem")},
+			inputs: []string{"order-item", "order_item"},
+			want:   names{Package: "order_item", Dir: "order_item", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
+		},
+		{
+			name: "renamed by its author",
+			files: map[string]string{
+				"orders/module.go":   "package order\n\nconst Name = prefix + \"orders\"\n",
+				"orders/contract.go": fmt.Sprintf(service, "order", "Parcel"),
+			},
+			inputs: []string{"orders"},
+			want:   names{Package: "order", Dir: "orders", Pascal: "Parcel", Kebab: "parcel", Camel: "parcel"},
+		},
+		{
+			name:   "an initialism",
+			files:  map[string]string{"httpclient/client.go": fmt.Sprintf(service, "httpclient", "HTTPClient")},
+			inputs: []string{"http-client"},
+			want:   names{Package: "httpclient", Dir: "httpclient", Pascal: "HTTPClient", Kebab: "http-client", Camel: "httpClient"},
+		},
+		{
+			name:   "no Service interface",
+			files:  map[string]string{"audit/audit.go": "package audit\n"},
+			inputs: []string{"audit"},
+			want:   names{Package: "audit", Dir: "audit", Pascal: "Audit", Kebab: "audit", Camel: "audit"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			writeFixture(t, filepath.Join("internal", "modules", "orderitem", "orderitem_module.go"), tt.source)
-			for _, input := range []string{"orderitem", "order-item", "order_item"} {
-				got, err := moduleNames(input)
+			for path, content := range tt.files {
+				writeFixture(t, filepath.Join("internal", "modules", filepath.FromSlash(path)), content)
+			}
+			for _, input := range tt.inputs {
+				got, err := existingModule(input)
 				if err != nil {
-					t.Fatalf("moduleNames(%q) error = %v", input, err)
+					t.Fatalf("existingModule(%q) error = %v", input, err)
 				}
-				if got.Pascal != "OrderItem" || got.Kebab != "order-item" || got.Package != "orderitem" {
-					t.Fatalf("moduleNames(%q) = %+v, want the words of const Name", input, got)
+				if got != tt.want {
+					t.Fatalf("existingModule(%q) = %+v, want %+v", input, got, tt.want)
 				}
 			}
 		})
 	}
 }
 
-func TestModuleNamesErrors(t *testing.T) {
+func TestExistingModuleErrors(t *testing.T) {
 	tests := []struct {
 		name  string
 		files map[string]string
@@ -106,43 +152,25 @@ func TestModuleNamesErrors(t *testing.T) {
 			want:  "module \"order-item\" not found at " + filepath.Join("internal", "modules", "orderitem"),
 		},
 		{
-			name:  "directory from an older fw",
-			files: map[string]string{"order_item/order_item_module.go": "package order_item\n"},
-			input: "order-item",
-			want:  "was made by an older fw: rename the directory, its package and its file prefixes to orderitem",
-		},
-		{
-			name:  "no const Name",
-			files: map[string]string{"orderitem/orderitem_module.go": "package orderitem\n"},
-			input: "orderitem",
-			want:  `declares no const Name: add const Name fw.ModuleName = "orderitem"`,
-		},
-		{
-			name: "const Name only in a test",
+			name: "two directories it could be",
 			files: map[string]string{
-				"orderitem/orderitem_module.go":      "package orderitem\n",
-				"orderitem/orderitem_module_test.go": "package orderitem\n\nconst Name = \"order-item\"\n",
+				"orderitem/orderitem.go":   "package orderitem\n",
+				"order_item/order_item.go": "package order_item\n",
 			},
 			input: "order-item",
-			want:  "declares no const Name",
+			want:  `module "order-item" could be any of orderitem, order_item: give its directory's name`,
 		},
 		{
-			name:  "const Name for another package",
-			files: map[string]string{"orderitem/orderitem_module.go": "package orderitem\n\nconst Name = \"user\"\n"},
+			name:  "no Go files",
+			files: map[string]string{"orderitem/README.md": "notes\n"},
 			input: "orderitem",
-			want:  `const Name "user" in ` + filepath.Join("internal", "modules", "orderitem") + " doesn't match its package orderitem",
+			want:  "module " + filepath.Join("internal", "modules", "orderitem") + " has no Go files",
 		},
 		{
-			name:  "invalid const Name",
-			files: map[string]string{"orderitem/orderitem_module.go": "package orderitem\n\nconst Name = \"Order Item\"\n"},
+			name:  "invalid Go",
+			files: map[string]string{"orderitem/orderitem.go": "package orderitem\n\nfunc {\n"},
 			input: "orderitem",
-			want:  "const Name in " + filepath.Join("internal", "modules", "orderitem") + ": invalid name",
-		},
-		{
-			name:  "const Name that isn't a literal",
-			files: map[string]string{"orderitem/orderitem_module.go": "package orderitem\n\nconst Name = prefix + \"item\"\n"},
-			input: "orderitem",
-			want:  "must be a string literal",
+			want:  "parse " + filepath.Join("internal", "modules", "orderitem", "orderitem.go"),
 		},
 	}
 	for _, tt := range tests {
@@ -151,10 +179,28 @@ func TestModuleNamesErrors(t *testing.T) {
 			for path, content := range tt.files {
 				writeFixture(t, filepath.Join("internal", "modules", filepath.FromSlash(path)), content)
 			}
-			_, err := moduleNames(tt.input)
+			_, err := existingModule(tt.input)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("moduleNames(%q) error = %v, want %q", tt.input, err, tt.want)
+				t.Fatalf("existingModule(%q) error = %v, want %q", tt.input, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestTypeWords(t *testing.T) {
+	for name, want := range map[string]string{
+		"User":       "user",
+		"OrderItem":  "order-item",
+		"HTTPClient": "http-client",
+		"UserID":     "user-id",
+		"IDToken":    "id-token",
+		"S3Bucket":   "s3-bucket",
+		"Oauth2":     "oauth2",
+		"JSON":       "json",
+		"orderItem":  "order-item",
+	} {
+		if got := strings.Join(typeWords(name), "-"); got != want {
+			t.Errorf("typeWords(%q) = %q, want %q", name, got, want)
+		}
 	}
 }

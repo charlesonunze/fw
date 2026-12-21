@@ -264,9 +264,36 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
 		"func (h *GRPCHandler) CreateUser(",
 		"func (h *GRPCHandler) GetUser(",
+		"var _ fwgrpc.Module = (*Module)(nil)",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated gRPC handler missing %q:\n%s", declaration, handler)
+		}
+	}
+}
+
+// Each transport file asserts that Module implements the interface its
+// transport looks for, so a method whose signature drifts fails the build
+// instead of the transport skipping the module.
+func TestTransportFilesAssertTheirTransportsModule(t *testing.T) {
+	n, err := parseName("order-item")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ transport, router, want string }{
+		{ModuleTransportHTTP, routerChi, `fwrouter "github.com/charlesonunze/fw/adapters/chi"`},
+		{ModuleTransportHTTP, routerGin, `fwrouter "github.com/charlesonunze/fw/adapters/gin"`},
+		{ModuleTransportGRPC, "", `fwgrpc "github.com/charlesonunze/fw/transport/grpc"`},
+	} {
+		data := moduleData{names: n, ModulePath: "example.com/app", Transport: tt.transport, Router: tt.router}
+		files, err := renderModuleFiles(data, []moduleTemplate{transportTemplate(tt.transport, tt.router)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := string(files[0].content)
+		assertion := strings.Fields(tt.want)[0] + ".Module = (*Module)(nil)"
+		if !strings.Contains(content, tt.want) || !strings.Contains(content, "var _ "+assertion) {
+			t.Errorf("%s file doesn't import %s and assert %s:\n%s", files[0].path, tt.want, assertion, content)
 		}
 	}
 }
