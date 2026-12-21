@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"bytes"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -11,43 +13,47 @@ import (
 	"testing"
 )
 
-func TestDecoupleMainTemplateUsesSelectedTransport(t *testing.T) {
+func TestMainTemplateUsesSelectedTransport(t *testing.T) {
 	tests := []struct {
-		name      string
-		transport string
-		want      string
-		doNotWant string
-		assertion string
+		name, router, transport string
+		want, doNotWant         []string
 	}{
-		{name: "http", transport: "http", want: "httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{", doNotWant: "fwgrpc", assertion: "var _ fwrouter.Module = module"},
-		{name: "grpc", transport: "grpc", want: "grpcTransport := fwgrpc.New(fwgrpc.Config{", doNotWant: "fwrouter", assertion: "var _ fwgrpc.Module = module"},
+		{"chi", routerChi, "http", []string{"router := chi.NewRouter()", "fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{"}, []string{"fwgrpc", "gin"}},
+		{"gin", routerGin, "http", []string{"router := gin.New()", "fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{"}, []string{"fwgrpc", "chi"}},
+		{"grpc", "", "grpc", []string{"grpcTransport := fwgrpc.New(fwgrpc.Config{"}, []string{"fwrouter", "fwhttp"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "main.go")
-			data := decoupleData{
-				names: names{Package: "user", Kebab: "user"}, ModuleName: "user-service", Port: ":8081",
-				Router: routerChi, Transport: tt.transport,
-			}
-			if err := writeTemplate(path, decoupleCmdTmpl, data); err != nil {
+			data := projectData{ModulePath: "example.com/user-service", Router: tt.router, Transport: tt.transport, Port: ":8081"}
+			if err := writeTemplate(path, projectMainTmpl, data); err != nil {
 				t.Fatalf("writeTemplate() error = %v", err)
 			}
 			content, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("ReadFile(%q) error = %v", path, err)
 			}
-			if !strings.Contains(string(content), tt.want) {
-				t.Errorf("generated main missing %q:\n%s", tt.want, content)
+			for _, want := range slices.Concat(tt.want, []string{
+				`Addr: ":8081"`,
+				`"example.com/user-service/internal/modules"`,
+				"app.RegisterModules(modules.All()...)",
+			}) {
+				if !strings.Contains(string(content), want) {
+					t.Errorf("generated main missing %q:\n%s", want, content)
+				}
 			}
-			if strings.Contains(string(content), tt.doNotWant) {
-				t.Errorf("generated main unexpectedly contains %q:\n%s", tt.doNotWant, content)
+			for _, unwanted := range tt.doNotWant {
+				if strings.Contains(string(content), unwanted) {
+					t.Errorf("generated main unexpectedly contains %q:\n%s", unwanted, content)
+				}
 			}
-			if !strings.Contains(string(content), tt.assertion) {
-				t.Errorf("generated main missing interface assertion %q:\n%s", tt.assertion, content)
+			formatted, err := format.Source(content)
+			if err != nil {
+				t.Fatalf("generated main is invalid Go: %v\n%s", err, content)
 			}
-			if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
-				t.Errorf("generated main is invalid Go: %v\n%s", err, content)
+			if !bytes.Equal(formatted, content) {
+				t.Errorf("generated main isn't gofmt-formatted:\n%s", content)
 			}
 		})
 	}
@@ -229,7 +235,7 @@ import _ "example.com/app/internal/modules/../outside"
 	}
 }
 
-func TestRestructureModuleSupportsFlatLayout(t *testing.T) {
+func TestRestructureModuleKeepsTheModuleDirectory(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	source := filepath.Join("internal", "modules", "order", "order_grpc.go")
@@ -243,12 +249,12 @@ import "example.com/app/internal/modules/order/pb"
 		t.Fatalf("restructureModule() error = %v", err)
 	}
 
-	generated := filepath.Join(output, "internal", "order_grpc.go")
+	generated := filepath.Join(output, "internal", "modules", "order", "order_grpc.go")
 	content, err := os.ReadFile(generated)
 	if err != nil {
 		t.Fatalf("ReadFile(%q) error = %v", generated, err)
 	}
-	if !strings.Contains(string(content), `"order-service/internal/pb"`) {
+	if !strings.Contains(string(content), `"order-service/internal/modules/order/pb"`) {
 		t.Errorf("generated import was not rewritten:\\n%s", content)
 	}
 }
@@ -268,11 +274,11 @@ const documentation = "example.com/app/internal/modules/order/pb"
 	if err := restructureModule("order", "example.com/app", "order-service", output); err != nil {
 		t.Fatalf("restructureModule() error = %v", err)
 	}
-	content, err := os.ReadFile(filepath.Join(output, "internal", "order_service.go"))
+	content, err := os.ReadFile(filepath.Join(output, "internal", "modules", "order", "order_service.go"))
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	if !strings.Contains(string(content), `import _ "order-service/internal/pb"`) {
+	if !strings.Contains(string(content), `import _ "order-service/internal/modules/order/pb"`) {
 		t.Errorf("generated import was not rewritten:\n%s", content)
 	}
 	if !strings.Contains(string(content), `const documentation = "example.com/app/internal/modules/order/pb"`) {
@@ -413,7 +419,52 @@ func (s *Service) create() {}
 	}
 }
 
-func TestDecoupledFlatModuleCompiles(t *testing.T) {
+func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+		t.Fatalf("NewModule() error = %v", err)
+	}
+	proto := func(goPackage string) string {
+		return "syntax = \"proto3\";\n\npackage example.v1;\n\noption go_package = \"" + goPackage + "\";\n\nmessage Item {}\n"
+	}
+	copied := map[string]string{
+		"order/v1/order.proto":  "example.com/app/internal/modules/order/pb;orderpb",
+		"order/v1/events.proto": "example.com/app/internal/modules/order/events",
+	}
+	for path, goPackage := range copied {
+		writeFixture(t, filepath.Join("proto", path), proto(goPackage))
+	}
+	notCopied := []string{"user/v1/user.proto", "orders/v1/orders.proto", "google/api/http.proto", "notes.proto"}
+	writeFixture(t, filepath.Join("proto", notCopied[0]), proto("example.com/app/internal/modules/user/pb"))
+	writeFixture(t, filepath.Join("proto", notCopied[1]), proto("example.com/app/internal/modules/orders/pb"))
+	writeFixture(t, filepath.Join("proto", notCopied[2]), proto("google.golang.org/genproto/googleapis/api/annotations;annotations"))
+	writeFixture(t, filepath.Join("proto", notCopied[3]), "syntax = \"proto3\";\n")
+
+	if err := DecoupleModule(io.Discard, "order", "example.com/app", "output", ":8081", "http", routerChi, ""); err != nil {
+		t.Fatalf("DecoupleModule() error = %v", err)
+	}
+	for path, goPackage := range copied {
+		content, err := os.ReadFile(filepath.Join("output", "proto", path))
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error = %v", path, err)
+		}
+		want := proto(strings.Replace(goPackage, "example.com/app/", "order-service/", 1))
+		if string(content) != want {
+			t.Errorf("%s = %q, want %q", path, content, want)
+		}
+		if source, err := os.ReadFile(filepath.Join("proto", path)); err != nil || string(source) != proto(goPackage) {
+			t.Errorf("source %s changed: %q, %v", path, source, err)
+		}
+	}
+	for _, path := range notCopied {
+		if _, err := os.Stat(filepath.Join("output", "proto", path)); !os.IsNotExist(err) {
+			t.Errorf("copied %s, which isn't the module's: %v", path, err)
+		}
+	}
+}
+
+func TestDecoupledModuleCompiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping decoupled project compilation in short mode")
 	}
@@ -441,18 +492,20 @@ func TestDecoupledFlatModuleCompiles(t *testing.T) {
 		t.Fatalf("DecoupleModule() error = %v", err)
 	}
 	output := filepath.Join("microservices", "order-item")
-	for file, want := range map[string]string{
-		"go.mod":                        "module order-item-service",
-		filepath.Join("cmd", "main.go"): `orderitem "order-item-service/internal"`,
-		"Dockerfile":                    `ENTRYPOINT ["/bin/order-item"]`,
-		filepath.Join("internal", "orderitem_module.go"): `const Name fw.ModuleName = "order-item"`,
+	for _, file := range []struct{ path, want string }{
+		{"go.mod", "module order-item-service"},
+		{filepath.Join("cmd", "main.go"), `"order-item-service/internal/modules"`},
+		{modulesFile, `"order-item-service/internal/modules/orderitem"`},
+		{modulesFile, "orderitem.New(),"},
+		{"Dockerfile", `ENTRYPOINT ["/bin/order-item"]`},
+		{filepath.Join("internal", "modules", "orderitem", "orderitem_module.go"), `const Name fw.ModuleName = "order-item"`},
 	} {
-		content, err := os.ReadFile(filepath.Join(output, file))
+		content, err := os.ReadFile(filepath.Join(output, file.path))
 		if err != nil {
-			t.Fatalf("ReadFile(%q) error = %v", file, err)
+			t.Fatalf("ReadFile(%q) error = %v", file.path, err)
 		}
-		if !strings.Contains(string(content), want) {
-			t.Errorf("%s missing %q:\n%s", file, want, content)
+		if !strings.Contains(string(content), file.want) {
+			t.Errorf("%s missing %q:\n%s", file.path, file.want, content)
 		}
 	}
 	assertPortableLocalReplacements(t, output, routerChi, frameworkRoot(t))

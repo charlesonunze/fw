@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +28,6 @@ type decoupleData struct {
 	Port        string // e.g. ":8081"
 	ExposedPort string // e.g. "8081"
 	GoVersion   string // e.g. "1.25.2"
-	Router      string // chi or gin
-	Transport   string // http or grpc
 }
 
 type clientData struct {
@@ -119,18 +118,28 @@ func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router,
 		Port:        port,
 		ExposedPort: exposedPort,
 		GoVersion:   goVersion,
-		Router:      router,
-		Transport:   transport,
+	}
+	protos, err := moduleProtos(n.Dir, modPath, data.ModuleName)
+	if err != nil {
+		return fmt.Errorf("find the module's proto files: %w", err)
 	}
 	if err := createGeneratedDir(output); err != nil {
 		return err
 	}
 	defer cleanupGeneratedDir(output, &err)
 
-	// 4. Restructure module files into a flat internal/ layout with rewritten imports
-	fmt.Fprintf(w, "  copy   internal/modules/%s → %s/internal/\n", n.Dir, output)
+	// 4. Copy the module to the same directory of the new project, and its
+	// proto files to proto/, rewriting its imports and their go_package.
+	fmt.Fprintf(w, "  copy   internal/modules/%s → %s\n", n.Dir, filepath.Join(output, "internal", "modules", n.Dir))
 	if err = restructureModule(n.Dir, modPath, data.ModuleName, output); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
+	}
+	for _, proto := range protos {
+		path := filepath.Join("proto", proto.path)
+		fmt.Fprintf(w, "  copy   %s\n", path)
+		if err = writeFileExclusive(filepath.Join(output, path), proto.content, proto.mode); err != nil {
+			return err
+		}
 	}
 
 	// 5. Generate client scaffolds for each dependency, named after the
@@ -166,20 +175,29 @@ func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router,
 		}
 	}
 
-	// 6. Write scaffolded project files
-	scaffoldedFiles := []struct {
-		relPath string
-		tmpl    string
-	}{
-		{filepath.Join("cmd", "main.go"), decoupleCmdTmpl},
-		{"Dockerfile", decoupleDockerfileTmpl},
+	// 6. Write the files a fw new project starts with: the same cmd/main.go,
+	// and a modules file that lists the module.
+	mainPath := filepath.Join("cmd", "main.go")
+	fmt.Fprintf(w, "  create %s\n", mainPath)
+	if err = writeTemplate(filepath.Join(output, mainPath), projectMainTmpl, projectData{
+		ModulePath: data.ModuleName,
+		Router:     replacementRouter,
+		Transport:  transport,
+		Port:       port,
+	}); err != nil {
+		return err
 	}
-
-	for _, f := range scaffoldedFiles {
-		fmt.Fprintf(w, "  create %s\n", f.relPath)
-		if err = writeTemplate(filepath.Join(output, f.relPath), f.tmpl, data); err != nil {
-			return err
-		}
+	modules, err := addToModulesFile([]byte(modulesFileContent), data.ModuleName+"/internal/modules/"+n.Dir, n.Package)
+	if err != nil {
+		return fmt.Errorf("list the module in %s: %w", modulesFile, err)
+	}
+	fmt.Fprintf(w, "  create %s\n", modulesFile)
+	if err = writeFileExclusive(filepath.Join(output, modulesFile), modules, 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "  create Dockerfile\n")
+	if err = writeTemplate(filepath.Join(output, "Dockerfile"), decoupleDockerfileTmpl, data); err != nil {
+		return err
 	}
 	if err = writeDevelopmentFiles(w, output); err != nil {
 		return err
@@ -588,12 +606,13 @@ func writeGoMod(output, moduleName, goVersion string) error {
 	return writeFileExclusive(path, []byte(content), 0o644)
 }
 
-// restructureModule copies a module into the standalone service's internal
-// package and rewrites imports rooted at the original module path.
+// restructureModule copies a module to the same directory of the standalone
+// service, internal/modules/<name>, and rewrites the imports of its own
+// packages to the new module path.
 func restructureModule(name, modPath, moduleName, output string) error {
 	srcBase := filepath.Join("internal", "modules", name)
 	oldImportRoot := modPath + "/internal/modules/" + name
-	newImportRoot := moduleName + "/internal"
+	newImportRoot := moduleName + "/internal/modules/" + name
 
 	return filepath.Walk(srcBase, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -611,7 +630,7 @@ func restructureModule(name, modPath, moduleName, output string) error {
 			return err
 		}
 
-		dst := filepath.Join(output, "internal", rel)
+		dst := filepath.Join(output, "internal", "modules", name, rel)
 
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -658,76 +677,69 @@ func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) 
 	return rewritten.Bytes(), nil
 }
 
-// --- Templates ---
-
-var decoupleCmdTmpl = `package main
-
-import (
-	"context"
-	"log"
-	"os"
-	"os/signal"
-	"syscall"
-
-	"github.com/charlesonunze/fw"
-	{{- if eq .Transport "http" }}
-	fwhttp "github.com/charlesonunze/fw/transport/http"
-	{{- if eq .Router "chi" }}
-	fwrouter "github.com/charlesonunze/fw/adapters/chi"
-	"github.com/go-chi/chi/v5"
-	{{- else }}
-	fwrouter "github.com/charlesonunze/fw/adapters/gin"
-	"github.com/gin-gonic/gin"
-	{{- end }}
-	{{- else }}
-	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
-	{{- end }}
-	{{ .Package }} "{{ .ModuleName }}/internal"
-)
-
-func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
-	{{- if eq .Transport "http" }}
-	{{- if eq .Router "chi" }}
-	router := chi.NewRouter()
-	{{- else }}
-	// Gin starts in debug mode, which prints a warning and every route.
-	// Set GIN_MODE=debug to get that back.
-	if os.Getenv(gin.EnvGinMode) == "" {
-		gin.SetMode(gin.ReleaseMode)
-	}
-	router := gin.New()
-	{{- end }}
-	httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{
-		Addr: "{{ .Port }}",
-	})
-	app := fw.New(fw.Config{
-		Transports: []fw.Transport{httpTransport},
-	})
-	{{- else }}
-	grpcTransport := fwgrpc.New(fwgrpc.Config{Addr: "{{ .Port }}"})
-	app := fw.New(fw.Config{
-		Transports: []fw.Transport{grpcTransport},
-	})
-	{{- end }}
-	module := {{ .Package }}.New()
-	{{- if eq .Transport "http" }}
-	var _ fwrouter.Module = module
-	{{- else }}
-	var _ fwgrpc.Module = module
-	{{- end }}
-
-	if err := app.RegisterModules(module); err != nil {
-		log.Fatal(err)
-	}
-
-	if err := app.Start(ctx); err != nil {
-		log.Fatal(err)
-	}
+// moduleProto is one of the decoupled module's proto files, with its
+// go_package moved to the new module path.
+type moduleProto struct {
+	path    string // relative to proto/
+	content []byte
+	mode    os.FileMode
 }
-`
+
+// moduleProtos returns the proto files under proto/ whose go_package is in
+// the module at internal/modules/<dir>, or in one of its packages, so that
+// fw generate proto can regenerate the module's code in the new project. A
+// project without proto/ has none.
+func moduleProtos(dir, modPath, newModPath string) ([]moduleProto, error) {
+	if err := validateLocalDirectoryPath("proto"); err != nil {
+		return nil, err
+	}
+	oldRoot := modPath + "/internal/modules/" + dir
+	newRoot := newModPath + "/internal/modules/" + dir
+	var protos []moduleProto
+	err := filepath.WalkDir("proto", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || filepath.Ext(path) != ".proto" {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("refuse to copy non-regular proto file %s", path)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		match := goPackagePattern.FindSubmatchIndex(content)
+		if match == nil {
+			return nil
+		}
+		importPath := string(content[match[2]:match[3]])
+		if importPath != oldRoot && !strings.HasPrefix(importPath, oldRoot+"/") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel("proto", path)
+		if err != nil {
+			return err
+		}
+		protos = append(protos, moduleProto{
+			path:    relative,
+			content: slices.Concat(content[:match[2]], []byte(newRoot+strings.TrimPrefix(importPath, oldRoot)), content[match[3]:]),
+			mode:    info.Mode().Perm(),
+		})
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return protos, err
+}
+
+// --- Templates ---
 
 var decoupleDockerfileTmpl = `# syntax=docker/dockerfile:1
 

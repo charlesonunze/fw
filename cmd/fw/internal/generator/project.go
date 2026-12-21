@@ -20,7 +20,9 @@ const (
 type projectData struct {
 	ProjectName string
 	ModulePath  string
-	Router      string
+	Router      string // chi or gin, for the HTTP transport
+	Transport   string // http or grpc
+	Port        string // the listen address, e.g. ":8080"
 }
 
 // NewProject scaffolds a runnable project using the selected router adapter.
@@ -50,6 +52,8 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 		ProjectName: name,
 		ModulePath:  modulePath,
 		Router:      router,
+		Transport:   "http",
+		Port:        ":8080",
 	}
 
 	mainPath := filepath.Join(name, "cmd", "main.go")
@@ -209,6 +213,9 @@ func runGo(dir string, args ...string) error {
 	return cmd.Run()
 }
 
+// projectMainTmpl is the cmd/main.go that fw new writes, and fw decouple too,
+// for an HTTP or a gRPC service. It registers the modules that
+// internal/modules lists.
 var projectMainTmpl = `package main
 
 import (
@@ -219,12 +226,15 @@ import (
 	"syscall"
 
 	"github.com/charlesonunze/fw"
-	fwhttp "github.com/charlesonunze/fw/transport/http"
-{{- if eq .Router "chi" }}
+{{- if eq .Transport "grpc" }}
+	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
+{{- else if eq .Router "chi" }}
 	fwrouter "github.com/charlesonunze/fw/adapters/chi"
+	fwhttp "github.com/charlesonunze/fw/transport/http"
 	"github.com/go-chi/chi/v5"
 {{- else }}
 	fwrouter "github.com/charlesonunze/fw/adapters/gin"
+	fwhttp "github.com/charlesonunze/fw/transport/http"
 	"github.com/gin-gonic/gin"
 {{- end }}
 
@@ -235,6 +245,14 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+{{- if eq .Transport "grpc" }}
+	grpcTransport := fwgrpc.New(fwgrpc.Config{
+		Addr: "{{ .Port }}",
+	})
+	app := fw.New(fw.Config{
+		Transports: []fw.Transport{grpcTransport},
+	})
+{{- else }}
 {{- if eq .Router "chi" }}
 	router := chi.NewRouter()
 {{- else }}
@@ -246,11 +264,12 @@ func main() {
 	router := gin.New()
 {{- end }}
 	httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{
-		Addr: ":8080",
+		Addr: "{{ .Port }}",
 	})
 	app := fw.New(fw.Config{
 		Transports: []fw.Transport{httpTransport},
 	})
+{{- end }}
 
 	// fw generate module adds each new module to modules.All.
 	if err := app.RegisterModules(modules.All()...); err != nil {

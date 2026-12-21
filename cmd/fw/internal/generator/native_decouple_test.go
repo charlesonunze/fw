@@ -31,7 +31,7 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 			if got, err := ResolveRouter(output, ""); err != nil || got != router {
 				t.Fatalf("router = %q, %v", got, err)
 			}
-			writeNativeRouteTest(t, output, "user-service/internal", router)
+			writeNativeRouteTest(t, output, "user-service/internal/modules/user", router)
 			if err := runGo(output, "mod", "tidy"); err != nil {
 				t.Fatal(err)
 			}

@@ -120,7 +120,7 @@ func TestRestructureModulePreservesAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for path, want := range files {
-		path := filepath.Join("output/internal", path)
+		path := filepath.Join("output/internal/modules/user", path)
 		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Error(err)

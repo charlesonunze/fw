@@ -130,9 +130,9 @@ import (
 			output := buffer.String()
 			for _, want := range []string{
 				"copied Go files still import source-project packages:",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":4: example.com/app/internal/database",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":5: example.com/app/internal/modules/user",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":6: example.com/app/internal/services/postgres",
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":4: example.com/app/internal/database",
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":5: example.com/app/internal/modules/user",
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":6: example.com/app/internal/services/postgres",
 				"These imports were not migrated.",
 				"A replace directive does not bypass Go's internal-package visibility rules.",
 				"Resolve the source-project imports listed above",
@@ -148,12 +148,12 @@ import (
 			if err != nil || string(original) != source {
 				t.Fatalf("source changed: %q, %v", original, err)
 			}
-			copied, err := os.ReadFile("output/internal/order_dependencies.go")
+			copied, err := os.ReadFile("output/internal/modules/order/order_dependencies.go")
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, want := range []string{
-				"order-service/internal/pb",
+				"order-service/internal/modules/order/pb",
 				"example.com/app/internal/database",
 				"example.com/app/internal/modules/user",
 				"example.com/app/internal/services/postgres",
