@@ -43,7 +43,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 			case ModuleTransportGRPC:
 				writeFixture(t, filepath.Join(base, "user_grpc_test.go"), generatedGRPCTests)
 			}
-			if err := addLocalReplacements(".", tt.router, frameworkRoot(t)); err != nil {
+			if err := addLocalReplacements(io.Discard, ".", tt.router, frameworkRoot(t)); err != nil {
 				t.Fatal(err)
 			}
 			if err := runGo(".", "mod", "tidy"); err != nil {

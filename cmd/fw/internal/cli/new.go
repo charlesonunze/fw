@@ -32,7 +32,7 @@ func newProjectCommand() *cobra.Command {
 				return fmt.Errorf("module path is required")
 			}
 
-			return generator.NewProject(projectName, modulePath, router, localFW)
+			return generator.NewProject(cmd.OutOrStdout(), projectName, modulePath, router, localFW)
 		},
 	}
 	cmd.Flags().StringVar(&modulePath, "module", "", "Go module path (e.g. github.com/you/myapp)")

@@ -40,7 +40,7 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 			workspace := t.TempDir()
 			t.Chdir(workspace)
 			modulePath := "example.com/" + router + "-app"
-			if err := NewProject("app", modulePath, router, root); err != nil {
+			if err := NewProject(io.Discard, "app", modulePath, router, root); err != nil {
 				t.Fatalf("NewProject() error = %v", err)
 			}
 			t.Chdir(filepath.Join(workspace, "app"))

@@ -33,7 +33,7 @@ import "google.golang.org/grpc"
 func (*Module) RegisterGRPC(*grpc.Server) {}
 `)
 			}
-			if err := DecoupleModule("order", "example.com/app", "output", ":8081", transport, routerChi, ""); err != nil {
+			if err := DecoupleModule(io.Discard, "order", "example.com/app", "output", ":8081", transport, routerChi, ""); err != nil {
 				t.Fatal(err)
 			}
 			content, err := os.ReadFile("output/internal/clients/user/client.go")
@@ -168,7 +168,7 @@ func TestDecoupleModuleRejectsSymlinkedAssets(t *testing.T) {
 			if err := os.Symlink(target, link); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
-			err = DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
+			err = DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8081", "http", routerChi, "")
 			if err == nil || !strings.Contains(err.Error(), "non-regular") {
 				t.Fatalf("error = %v, want non-regular file error", err)
 			}
@@ -198,7 +198,7 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
-			err := DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
+			err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8081", "http", routerChi, "")
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want %q", err, tt.want)
 			}

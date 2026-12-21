@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -122,13 +123,11 @@ import (
 			writeFixture(t, "internal/modules/order/pb/types.go", "package pb\n")
 			writeFixture(t, "internal/database/schema.go", "package database\n")
 
-			var generateErr error
-			output := captureStdout(t, func() {
-				generateErr = DecoupleModule("order", "example.com/app", "output", ":8081", tt.transport, tt.router, "")
-			})
-			if generateErr != nil {
-				t.Fatal(generateErr)
+			var buffer bytes.Buffer
+			if err := DecoupleModule(&buffer, "order", "example.com/app", "output", ":8081", tt.transport, tt.router, ""); err != nil {
+				t.Fatal(err)
 			}
+			output := buffer.String()
 			for _, want := range []string{
 				"copied Go files still import source-project packages:",
 				filepath.FromSlash("output/internal/order_dependencies.go") + ":4: example.com/app/internal/database",
@@ -177,13 +176,11 @@ func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDecoupleAssetFixture(t)
-	var generateErr error
-	output := captureStdout(t, func() {
-		generateErr = DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
-	})
-	if generateErr != nil {
-		t.Fatal(generateErr)
+	var buffer bytes.Buffer
+	if err := DecoupleModule(&buffer, "user", "example.com/app", "output", ":8081", "http", routerChi, ""); err != nil {
+		t.Fatal(err)
 	}
+	output := buffer.String()
 	if strings.Contains(output, "warn") || strings.Contains(output, "source-project imports") {
 		t.Fatalf("unexpected diagnostic for self-contained module:\n%s", output)
 	}

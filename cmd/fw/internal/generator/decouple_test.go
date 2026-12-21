@@ -143,7 +143,7 @@ func (m *Module) RegisterGRPC(string) {}
 }
 
 func TestDecoupleModuleRejectsInvalidTransport(t *testing.T) {
-	err := DecoupleModule("user", "example.com/app", "output", ":8080", "htttp", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080", "htttp", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "unsupported transport") {
 		t.Fatalf("DecoupleModule() error = %v, want unsupported transport error", err)
 	}
@@ -152,7 +152,7 @@ func TestDecoupleModuleRejectsInvalidTransport(t *testing.T) {
 func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	err := DecoupleModule("user", "example.com/app", "output", ":8080\nEXPOSE 22", "http", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080\nEXPOSE 22", "http", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "invalid listen address") {
 		t.Fatalf("DecoupleModule() error = %v, want invalid address error", err)
 	}
@@ -168,7 +168,7 @@ func TestDecoupleModuleRejectsTransportNotImplementedByModule(t *testing.T) {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
-	err := DecoupleModule("user", "example.com/app", "output", ":9090", "grpc", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":9090", "grpc", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "does not implement fwgrpc.Module") {
 		t.Fatalf("DecoupleModule() error = %v, want missing fwgrpc.Module error", err)
 	}
@@ -288,7 +288,7 @@ func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
 	}
 
 	output := filepath.Join("internal", "modules", "user", "standalone")
-	err := DecoupleModule("user", "example.com/app", output, ":8080", "http", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", output, ":8080", "http", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "inside source") {
 		t.Fatalf("DecoupleModule() error = %v, want source containment error", err)
 	}
@@ -305,7 +305,7 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 		t.Fatalf("NewModule() error = %v", err)
 	}
 
-	err := DecoupleModule("user", "example.com/app", "output", ":8080", "http", routerChi, frameworkRoot(t))
+	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8080", "http", routerChi, frameworkRoot(t))
 	if err == nil || !strings.Contains(err.Error(), "add local module replacements") {
 		t.Fatalf("DecoupleModule() error = %v, want go mod edit error", err)
 	}
@@ -429,6 +429,7 @@ func TestDecoupledFlatModuleCompiles(t *testing.T) {
 	// back from the type its Service creates, and an empty output means
 	// microservices/<name>.
 	if err := DecoupleModule(
+		io.Discard,
 		"orderitem",
 		"example.com/app",
 		"",
@@ -485,6 +486,7 @@ func (m *Module) RegisterGRPC(*grpc.Server) {}
 
 	output := filepath.Join("microservices", "user-grpc")
 	if err := DecoupleModule(
+		io.Discard,
 		"user",
 		"example.com/app",
 		output,

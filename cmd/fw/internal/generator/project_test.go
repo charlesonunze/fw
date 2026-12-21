@@ -97,7 +97,7 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 			t.Chdir(workspace)
 
 			project := router + "-app"
-			if err := NewProject(project, "example.com/"+project, router, root); err != nil {
+			if err := NewProject(io.Discard, project, "example.com/"+project, router, root); err != nil {
 				t.Fatalf("NewProject() error = %v", err)
 			}
 			assertPortableLocalReplacements(t, project, router, root)
@@ -237,7 +237,7 @@ func TestGeneratedAlternativeModuleTransportsCompile(t *testing.T) {
 			t.Chdir(workspace)
 			project := transport + "-app"
 			modulePath := "example.com/" + project
-			if err := NewProject(project, modulePath, routerChi, root); err != nil {
+			if err := NewProject(io.Discard, project, modulePath, routerChi, root); err != nil {
 				t.Fatalf("NewProject() error = %v", err)
 			}
 
@@ -259,14 +259,14 @@ func TestNewProjectRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 	workspace := t.TempDir()
 	t.Chdir(workspace)
 
-	if err := NewProject("../escape", "example.com/app", routerChi, ""); err == nil {
+	if err := NewProject(io.Discard, "../escape", "example.com/app", routerChi, ""); err == nil {
 		t.Fatal("NewProject() error = nil, want invalid project name error")
 	}
 	if _, err := os.Lstat(filepath.Join(filepath.Dir(workspace), "escape")); !os.IsNotExist(err) {
 		t.Fatalf("unsafe project path was created; stat error = %v", err)
 	}
 
-	if err := NewProject("todo", "example.com/app\nreplace evil.invalid => /tmp", routerChi, ""); err == nil {
+	if err := NewProject(io.Discard, "todo", "example.com/app\nreplace evil.invalid => /tmp", routerChi, ""); err == nil {
 		t.Fatal("NewProject() error = nil, want invalid module path error")
 	}
 	if _, err := os.Lstat("todo"); !os.IsNotExist(err) {
@@ -278,7 +278,7 @@ func TestNewProjectRollsBackFailedGeneration(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 
-	err := NewProject("todo", "example.com/todo", routerChi, "")
+	err := NewProject(io.Discard, "todo", "example.com/todo", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "initialize go module") {
 		t.Fatalf("NewProject() error = %v, want go mod initialization error", err)
 	}

@@ -25,7 +25,7 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 			}
 			writeDecoupleAssetFixture(t)
 			output := filepath.Join("microservices", "user")
-			if err := DecoupleModule("user", "example.com/app", output, ":8081", "http", "", frameworkRoot(t)); err != nil {
+			if err := DecoupleModule(io.Discard, "user", "example.com/app", output, ":8081", "http", "", frameworkRoot(t)); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := ResolveRouter(output, ""); err != nil || got != router {
@@ -47,7 +47,7 @@ func TestDecoupleRejectsWrongNativeRouterBeforeWriting(t *testing.T) {
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerGin}); err != nil {
 		t.Fatal(err)
 	}
-	err := DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
+	err := DecoupleModule(io.Discard, "user", "example.com/app", "output", ":8081", "http", routerChi, "")
 	if err == nil || !strings.Contains(err.Error(), "fwchi.Module") {
 		t.Fatalf("error = %v", err)
 	}

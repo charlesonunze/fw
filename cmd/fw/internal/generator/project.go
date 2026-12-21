@@ -2,6 +2,7 @@ package generator
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +26,7 @@ type projectData struct {
 // NewProject scaffolds a runnable project using the selected router adapter.
 // If localFWPath is non-empty, replace directives point to the local framework
 // and adapter modules.
-func NewProject(name, modulePath, router, localFWPath string) (err error) {
+func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err error) {
 	if err := validateProjectName(name); err != nil {
 		return err
 	}
@@ -52,42 +53,42 @@ func NewProject(name, modulePath, router, localFWPath string) (err error) {
 	}
 
 	mainPath := filepath.Join(name, "cmd", "main.go")
-	fmt.Printf("  create %s\n", mainPath)
+	fmt.Fprintf(w, "  create %s\n", mainPath)
 	if err = writeTemplate(mainPath, projectMainTmpl, data); err != nil {
 		return err
 	}
 	modulesPath := filepath.Join(name, modulesFile)
-	fmt.Printf("  create %s\n", modulesPath)
+	fmt.Fprintf(w, "  create %s\n", modulesPath)
 	if err = writeFileExclusive(modulesPath, []byte(modulesFileContent), 0o644); err != nil {
 		return err
 	}
-	if err = writeDevelopmentFiles(name); err != nil {
+	if err = writeDevelopmentFiles(w, name); err != nil {
 		return err
 	}
 	if err = writeRouterMetadata(name, router); err != nil {
 		return err
 	}
 
-	fmt.Printf("  init   go mod\n")
+	fmt.Fprintf(w, "  init   go mod\n")
 	if err = runGo(name, "mod", "init", modulePath); err != nil {
 		return fmt.Errorf("initialize go module: %w", err)
 	}
 
 	if localFWPath != "" {
-		if err = addLocalReplacements(name, router, localFWPath); err != nil {
+		if err = addLocalReplacements(w, name, router, localFWPath); err != nil {
 			return err
 		}
-	} else if err = pinFWModules(os.Stdout, name, fwImportPath, adapterModule(router)); err != nil {
+	} else if err = pinFWModules(w, name, fwImportPath, adapterModule(router)); err != nil {
 		return err
 	}
 
-	fmt.Printf("  tidy   go mod\n")
+	fmt.Fprintf(w, "  tidy   go mod\n")
 	if err = runGo(name, "mod", "tidy"); err != nil {
 		return fmt.Errorf("tidy go module: %w", err)
 	}
 
-	fmt.Printf("\nProject %q created successfully!\n", name)
-	fmt.Printf("\n  cd %s\n  fw generate module <name>\n  fw generate service <name>\n  fw dev\n\n", name)
+	fmt.Fprintf(w, "\nProject %q created successfully!\n", name)
+	fmt.Fprintf(w, "\n  cd %s\n  fw generate module <name>\n  fw generate service <name>\n  fw dev\n\n", name)
 
 	return nil
 }
@@ -108,7 +109,7 @@ func validateRouter(router string) error {
 	}
 }
 
-func addLocalReplacements(projectDir, router, localFWPath string) error {
+func addLocalReplacements(w io.Writer, projectDir, router, localFWPath string) error {
 	absFWPath, err := validateLocalReplacements(router, localFWPath)
 	if err != nil {
 		return err
@@ -118,7 +119,7 @@ func addLocalReplacements(projectDir, router, localFWPath string) error {
 		return fmt.Errorf("resolve local fw replacement: %w", err)
 	}
 
-	fmt.Printf("  edit   go mod (local replacements)\n")
+	fmt.Fprintf(w, "  edit   go mod (local replacements)\n")
 	args := []string{
 		"mod", "edit",
 		"-require=github.com/charlesonunze/fw@v0.0.0",

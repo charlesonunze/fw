@@ -31,7 +31,7 @@ func newDecoupleCommand() *cobra.Command {
 			}
 			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
 
-			return generator.DecoupleModule(moduleName, modPath, output, port, transport, router, localFW)
+			return generator.DecoupleModule(cmd.OutOrStdout(), moduleName, modPath, output, port, transport, router, localFW)
 		},
 	}
 	cmd.Flags().StringVar(&output, "output", "", "Output path for the new service (default: ./microservices/<module>)")

@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/version"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ type clientData struct {
 
 // DecoupleModule generates a new standalone project for the target module.
 // An empty output means microservices/<name>.
-func DecoupleModule(name, modPath, output, port, transport, router, localFWPath string) (err error) {
+func DecoupleModule(w io.Writer, name, modPath, output, port, transport, router, localFWPath string) (err error) {
 	if _, err := parseName(name); err != nil {
 		return err
 	}
@@ -127,7 +128,7 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	defer cleanupGeneratedDir(output, &err)
 
 	// 4. Restructure module files into a flat internal/ layout with rewritten imports
-	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", n.Dir, output)
+	fmt.Fprintf(w, "  copy   internal/modules/%s → %s/internal/\n", n.Dir, output)
 	if err = restructureModule(n.Dir, modPath, data.ModuleName, output); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
 	}
@@ -138,12 +139,12 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	for _, dep := range deps {
 		depNames, err := readModule(dep)
 		if err != nil {
-			fmt.Printf("  warn   no client for %s: %v\n", dep, err)
+			fmt.Fprintf(w, "  warn   no client for %s: %v\n", dep, err)
 			continue
 		}
 		methods, err := serviceMethods(dep)
 		if err != nil {
-			fmt.Printf("  warn   could not extract methods for %s: %v\n", dep, err)
+			fmt.Fprintf(w, "  warn   could not extract methods for %s: %v\n", dep, err)
 		}
 		cd := clientData{
 			DepName:   depNames.Package,
@@ -153,7 +154,7 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		clients = append(clients, dep)
 
 		clientPath := filepath.Join(output, "internal", "clients", dep, "client.go")
-		fmt.Printf("  create internal/clients/%s/client.go\n", dep)
+		fmt.Fprintf(w, "  create internal/clients/%s/client.go\n", dep)
 
 		tmpl := clientHTTPTmpl
 		if transport == "grpc" {
@@ -175,12 +176,12 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	for _, f := range scaffoldedFiles {
-		fmt.Printf("  create %s\n", f.relPath)
+		fmt.Fprintf(w, "  create %s\n", f.relPath)
 		if err = writeTemplate(filepath.Join(output, f.relPath), f.tmpl, data); err != nil {
 			return err
 		}
 	}
-	if err = writeDevelopmentFiles(output); err != nil {
+	if err = writeDevelopmentFiles(w, output); err != nil {
 		return err
 	}
 	if transport == "http" {
@@ -190,12 +191,12 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// Write go.mod (not a template — content is built dynamically)
-	fmt.Printf("  create go.mod\n")
+	fmt.Fprintf(w, "  create go.mod\n")
 	if err = writeGoMod(output, data.ModuleName, data.GoVersion); err != nil {
 		return err
 	}
 	if localFWPath != "" {
-		if err = addLocalReplacements(output, replacementRouter, localFWPath); err != nil {
+		if err = addLocalReplacements(w, output, replacementRouter, localFWPath); err != nil {
 			return err
 		}
 	} else {
@@ -203,7 +204,7 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		if transport == "http" {
 			pinned[1] = adapterModule(router)
 		}
-		if err = pinFWModules(os.Stdout, output, pinned...); err != nil {
+		if err = pinFWModules(w, output, pinned...); err != nil {
 			return err
 		}
 	}
@@ -214,33 +215,33 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 7. Print summary
-	fmt.Printf("\nModule %q scaffolded → %s\n\n", n.Kebab, output)
+	fmt.Fprintf(w, "\nModule %q scaffolded → %s\n\n", n.Kebab, output)
 	if len(imports) > 0 {
-		fmt.Println("  warn   copied Go files still import source-project packages:")
+		fmt.Fprintln(w, "  warn   copied Go files still import source-project packages:")
 		for _, imp := range imports {
-			fmt.Printf("         %s:%d: %s\n", imp.file, imp.line, imp.path)
+			fmt.Fprintf(w, "         %s:%d: %s\n", imp.file, imp.line, imp.path)
 		}
-		fmt.Println("         These imports were not migrated. Wire shared dependencies or remote clients explicitly.")
-		fmt.Println("         A replace directive does not bypass Go's internal-package visibility rules.")
-		fmt.Println()
+		fmt.Fprintln(w, "         These imports were not migrated. Wire shared dependencies or remote clients explicitly.")
+		fmt.Fprintln(w, "         A replace directive does not bypass Go's internal-package visibility rules.")
+		fmt.Fprintln(w)
 	}
-	fmt.Printf("Next steps:\n\n")
+	fmt.Fprintf(w, "Next steps:\n\n")
 	for i, dep := range clients {
-		fmt.Printf("  %d. Implement client stubs in %s/internal/clients/%s/client.go\n", i+1, output, dep)
+		fmt.Fprintf(w, "  %d. Implement client stubs in %s/internal/clients/%s/client.go\n", i+1, output, dep)
 	}
 	base := len(clients) + 1
 	if len(clients) > 0 {
-		fmt.Printf("  %d. Update the copied service to use the generated interface\n", base)
-		fmt.Printf("     instead of the original service registry type\n")
+		fmt.Fprintf(w, "  %d. Update the copied service to use the generated interface\n", base)
+		fmt.Fprintf(w, "     instead of the original service registry type\n")
 		base++
 	}
 	if len(imports) > 0 {
-		fmt.Printf("  %d. Resolve the source-project imports listed above and wire application services.\n", base)
+		fmt.Fprintf(w, "  %d. Resolve the source-project imports listed above and wire application services.\n", base)
 		base++
 	}
-	fmt.Printf("  %d. cd %s && go mod tidy && go build ./...\n\n", base, output)
-	fmt.Printf("  Run standalone:  fw dev\n")
-	fmt.Printf("  Build image:     docker build -t %s .\n\n", data.ModuleName)
+	fmt.Fprintf(w, "  %d. cd %s && go mod tidy && go build ./...\n\n", base, output)
+	fmt.Fprintf(w, "  Run standalone:  fw dev\n")
+	fmt.Fprintf(w, "  Build image:     docker build -t %s .\n\n", data.ModuleName)
 
 	return nil
 }
