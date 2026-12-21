@@ -68,16 +68,18 @@ func (*Module) RegisterGRPC(*grpc.Server) {}
 			if want := "Write the calls to the user service in " + filepath.Join("output", "internal", "modules", "user", "user_client.go"); !strings.Contains(summary.String(), want) {
 				t.Errorf("summary missing %q:\n%s", want, summary.String())
 			}
+			// go.mod keeps the source project's Go version, and the image
+			// builds with the newest patch release of its minor release.
 			for path, want := range map[string]string{
 				"go.mod":     "go 1.26.9",
-				"Dockerfile": "FROM golang:1.26.9-alpine",
+				"Dockerfile": "FROM golang:1.26-alpine AS build",
 			} {
 				content, err := os.ReadFile(filepath.Join("output", path))
 				if err != nil {
 					t.Fatal(err)
 				}
 				if !strings.Contains(string(content), want) {
-					t.Errorf("%s did not preserve the source Go version:\n%s", path, content)
+					t.Errorf("%s missing %q:\n%s", path, want, content)
 				}
 			}
 		})

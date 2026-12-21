@@ -27,7 +27,7 @@ type decoupleData struct {
 	ModuleName  string // the new module path, e.g. "github.com/acme/order-item-service"
 	Port        string // e.g. ":8081"
 	ExposedPort string // e.g. "8081"
-	GoVersion   string // e.g. "1.25.2"
+	GoVersion   string // the source project's, e.g. "1.26.9"
 }
 
 // DecoupleConfig says what fw decouple generates.
@@ -199,10 +199,6 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 	if err = writeFileExclusive(filepath.Join(output, modulesFile), modules, 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "  create Dockerfile\n")
-	if err = writeTemplate(filepath.Join(output, "Dockerfile"), decoupleDockerfileTmpl, data); err != nil {
-		return err
-	}
 	if err = writeDevelopmentFiles(w, output); err != nil {
 		return err
 	}
@@ -229,6 +225,9 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 		if err = pinFWModules(w, output, pinned...); err != nil {
 			return err
 		}
+	}
+	if err = writeDockerFiles(w, output, data.ExposedPort); err != nil {
+		return err
 	}
 
 	imports, err := findSourceImports(filepath.Join(output, "internal"), modPath)
@@ -529,19 +528,24 @@ func detectDeps(name, modPath string) ([]string, error) {
 
 // detectGoVersion reads the go version from the current project's go.mod.
 func detectGoVersion() (string, error) {
-	data, err := os.ReadFile("go.mod")
+	return readGoVersion("go.mod")
+}
+
+// readGoVersion reads the go directive of the go.mod file at path.
+func readGoVersion(path string) (string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read go.mod: %w", err)
+		return "", fmt.Errorf("read %s: %w", path, err)
 	}
-	file, err := modfile.Parse("go.mod", data, nil)
+	file, err := modfile.Parse(path, data, nil)
 	if err != nil {
-		return "", fmt.Errorf("parse go.mod: %w", err)
+		return "", fmt.Errorf("parse %s: %w", path, err)
 	}
 	if file.Go == nil {
-		return "", fmt.Errorf("go directive not found in go.mod")
+		return "", fmt.Errorf("go directive not found in %s", path)
 	}
 	if !version.IsValid("go" + file.Go.Version) {
-		return "", fmt.Errorf("invalid Go version %q in go.mod", file.Go.Version)
+		return "", fmt.Errorf("invalid Go version %q in %s", file.Go.Version, path)
 	}
 	return file.Go.Version, nil
 }
@@ -700,21 +704,3 @@ func moduleProtos(dir, modPath, newModPath string) ([]moduleProto, error) {
 	}
 	return protos, err
 }
-
-// --- Templates ---
-
-var decoupleDockerfileTmpl = `# syntax=docker/dockerfile:1
-
-FROM golang:{{ .GoVersion }}-alpine AS builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/{{ .Kebab }} ./cmd/
-
-FROM alpine:3.20
-WORKDIR /app
-COPY --from=builder /bin/{{ .Kebab }} /bin/{{ .Kebab }}
-EXPOSE {{ .ExposedPort }}
-ENTRYPOINT ["/bin/{{ .Kebab }}"]
-`

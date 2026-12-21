@@ -427,7 +427,7 @@ func TestDecoupledModuleCompiles(t *testing.T) {
 		{filepath.Join("cmd", "main.go"), `"example.com/order-item-service/internal/modules"`},
 		{modulesFile, `"example.com/order-item-service/internal/modules/orderitem"`},
 		{modulesFile, "orderitem.New(),"},
-		{"Dockerfile", `ENTRYPOINT ["/bin/order-item"]`},
+		{"Dockerfile", `ENTRYPOINT ["/app"]`},
 		{filepath.Join("internal", "modules", "orderitem", "orderitem_module.go"), `const Name fw.ModuleName = "order-item"`},
 	} {
 		content, err := os.ReadFile(filepath.Join(output, file.path))

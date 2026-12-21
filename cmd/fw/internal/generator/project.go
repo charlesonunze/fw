@@ -90,6 +90,13 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 	if err = runGo(name, "mod", "tidy"); err != nil {
 		return fmt.Errorf("tidy go module: %w", err)
 	}
+	exposedPort, err := validatePort(data.Port)
+	if err != nil {
+		return err
+	}
+	if err = writeDockerFiles(w, name, exposedPort); err != nil {
+		return err
+	}
 
 	fmt.Fprintf(w, "\nProject %q created successfully!\n", name)
 	fmt.Fprintf(w, "\n  cd %s\n  fw generate module <name>\n  fw generate service <name>\n  fw dev\n\n", name)
