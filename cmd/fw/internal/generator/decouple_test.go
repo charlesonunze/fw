@@ -3,8 +3,6 @@ package generator
 import (
 	"bytes"
 	"go/format"
-	"go/parser"
-	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -224,7 +222,10 @@ import (
 	}
 }
 
-func TestDetectDepsAcceptsAnyDirectoryGoImports(t *testing.T) {
+// TestDetectDepsCountsOnlyImportsOfAModule checks that any directory name
+// Go accepts works, and that importing only a module's subpackage doesn't
+// make the module a dependency, which would need a stand-in.
+func TestDetectDepsCountsOnlyImportsOfAModule(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	writeFixture(t, filepath.Join("internal", "modules", "order", "order_service.go"), `package order
@@ -239,7 +240,7 @@ import (
 	if err != nil {
 		t.Fatalf("detectDeps() error = %v", err)
 	}
-	if want := []string{"order_item", "user-profile"}; !slices.Equal(got, want) {
+	if want := []string{"order_item"}; !slices.Equal(got, want) {
 		t.Errorf("detectDeps() = %v, want %v", got, want)
 	}
 }
@@ -343,63 +344,6 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 	}
 }
 
-func TestGRPCClientTemplateRequiresCredentialsAndClosesConnection(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "client.go")
-	data := clientData{DepName: "user", DepPascal: "User", Methods: []string{"GetByID"}}
-	if err := writeTemplate(path, clientGRPCTmpl, data); err != nil {
-		t.Fatalf("writeTemplate() error = %v", err)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	for _, want := range []string{
-		"transportCredentials credentials.TransportCredentials",
-		"options ...grpc.DialOption",
-		"func (c *GRPCClient) Close() error",
-	} {
-		if !strings.Contains(string(content), want) {
-			t.Errorf("generated gRPC client missing %q:\n%s", want, content)
-		}
-	}
-	if strings.Contains(string(content), "credentials/insecure") {
-		t.Errorf("generated gRPC client hardcodes insecure credentials:\n%s", content)
-	}
-	if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
-		t.Errorf("generated gRPC client is invalid Go: %v\n%s", err, content)
-	}
-}
-
-func TestGRPCClientTemplateCompilesWithAndWithoutMethods(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping generated gRPC client compilation in short mode")
-	}
-	t.Setenv("GOWORK", "off")
-
-	for _, methods := range [][]string{nil, {"GetByID"}} {
-		workspace := t.TempDir()
-		writeFixture(t, filepath.Join(workspace, "go.mod"), `module example.com/client
-
-go 1.25.2
-
-require google.golang.org/grpc v1.83.2
-`)
-		if err := writeTemplate(
-			filepath.Join(workspace, "client.go"),
-			clientGRPCTmpl,
-			clientData{DepName: "user", DepPascal: "User", Methods: methods},
-		); err != nil {
-			t.Fatalf("writeTemplate() error = %v", err)
-		}
-		if err := runGo(workspace, "mod", "tidy"); err != nil {
-			t.Fatalf("tidy generated gRPC client module: %v", err)
-		}
-		if err := runGo(workspace, "test", "./..."); err != nil {
-			t.Fatalf("generated gRPC client with methods %v does not compile: %v", methods, err)
-		}
-	}
-}
-
 func TestWriteGoModDoesNotPinUnreleasedFrameworkVersion(t *testing.T) {
 	output := t.TempDir()
 	if err := writeGoMod(output, "user-service", "1.25.2"); err != nil {
@@ -411,34 +355,6 @@ func TestWriteGoModDoesNotPinUnreleasedFrameworkVersion(t *testing.T) {
 	}
 	if strings.Contains(string(content), "v0.0.0") {
 		t.Errorf("generated go.mod pins v0.0.0 without a replacement:\n%s", content)
-	}
-}
-
-func TestExtractMethodsExcludesServiceLifecycle(t *testing.T) {
-	const source = `package user
-
-type Service struct{}
-
-func (s *Service) Name() string { return "user.service" }
-func (s *Service) Health(context.Context) error { return nil }
-func (s *Service) Close() error { return nil }
-func (s *Service) GetByID() {}
-func (s *Service) create() {}
-`
-
-	for _, receiver := range []string{"service", "Service", "UserService"} {
-		t.Run(receiver, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "user_service.go")
-			writeFixture(t, path, strings.ReplaceAll(source, "Service", receiver))
-			got, err := extractMethods(path)
-			if err != nil {
-				t.Fatalf("extractMethods() error = %v", err)
-			}
-			want := []string{"GetByID"}
-			if !slices.Equal(got, want) {
-				t.Errorf("extractMethods() = %v, want %v", got, want)
-			}
-		})
 	}
 }
 

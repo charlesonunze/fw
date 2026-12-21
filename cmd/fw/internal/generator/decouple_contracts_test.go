@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -9,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestDecoupleModuleIncludesGeneratedServiceMethods(t *testing.T) {
+func TestDecoupleGeneratesStandInsForDependencies(t *testing.T) {
 	for _, transport := range []string{"http", "grpc"} {
 		t.Run(transport, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -33,17 +34,39 @@ import "google.golang.org/grpc"
 func (*Module) RegisterGRPC(*grpc.Server) {}
 `)
 			}
-			if err := DecoupleModule(io.Discard, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: transport, Router: routerChi}); err != nil {
+			var summary bytes.Buffer
+			if err := DecoupleModule(&summary, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: transport, Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
-			content, err := os.ReadFile("output/internal/clients/user/client.go")
-			if err != nil {
-				t.Fatal(err)
+			address, credentials := `os.Getenv("USER_URL")`, "Timeout: 10 * time.Second"
+			if transport == "grpc" {
+				address, credentials = `os.Getenv("USER_ADDR")`, `credentials.NewClientTLSFromCert(nil, "")`
 			}
-			for _, method := range []string{"Create", "GetByID"} {
-				if !strings.Contains(string(content), method+"(ctx context.Context) error") {
-					t.Errorf("client scaffold missing %s method:\n%s", method, content)
+			for path, wants := range map[string][]string{
+				"user_service.go": {
+					"type Service interface {\n\tfw.Service\n",
+					"type User struct {",
+					`var ErrNotFound = errors.New("user not found")`,
+				},
+				"user_client.go": {
+					"func (c *client) Create(ctx context.Context, entity *User) error {",
+					"func (c *client) GetByID(ctx context.Context, id string) (*User, error) {",
+					credentials,
+				},
+				"user_module.go": {`const Name fw.ModuleName = "user"`, address},
+			} {
+				content, err := os.ReadFile(filepath.Join("output", "internal", "modules", "user", path))
+				if err != nil {
+					t.Fatal(err)
 				}
+				for _, want := range wants {
+					if !strings.Contains(string(content), want) {
+						t.Errorf("%s missing %q:\n%s", path, want, content)
+					}
+				}
+			}
+			if want := "Write the calls to the user service in " + filepath.Join("output", "internal", "modules", "user", "user_client.go"); !strings.Contains(summary.String(), want) {
+				t.Errorf("summary missing %q:\n%s", want, summary.String())
 			}
 			for path, want := range map[string]string{
 				"go.mod":     "go 1.26.9",
