@@ -1,4 +1,4 @@
-package fwhttp
+package fwgrpc
 
 import (
 	"context"
@@ -10,11 +10,24 @@ import (
 	"time"
 
 	"github.com/charlesonunze/fw"
-	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
+	fwhttp "github.com/charlesonunze/fw/transport/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 )
+
+// muxAdapter is the smallest fwhttp.Adapter: modules add no routes, and the
+// transport serves the health endpoints itself.
+type muxAdapter struct{ *http.ServeMux }
+
+func (muxAdapter) RegisterModules([]fw.Module) error { return nil }
+
+// readiness is the part of the HTTP readiness body this test reads.
+type readiness struct {
+	Services map[string]struct {
+		Status string `json:"status"`
+	} `json:"services"`
+}
 
 type healthProbeService struct {
 	name  string
@@ -26,10 +39,13 @@ func (s *healthProbeService) Health(ctx context.Context) error { return s.check(
 func (*healthProbeService) Close() error                       { return nil }
 
 func TestReadinessIsolationAcrossTransports(t *testing.T) {
-	httpTransport := New(newTestRouter(), Config{Addr: "127.0.0.1:0", Health: HealthConfig{ShowDetails: true}})
-	grpcTransport := fwgrpc.New(fwgrpc.Config{Addr: "127.0.0.1:0"})
+	httpTransport := fwhttp.New(muxAdapter{http.NewServeMux()}, fwhttp.Config{
+		Addr:   "127.0.0.1:0",
+		Health: fwhttp.HealthConfig{ShowDetails: true},
+	})
+	grpcTransport := New(Config{Addr: "127.0.0.1:0"})
 	app := fw.New(fw.Config{
-		Logger:     testLogger{},
+		Logger:     testLogger(),
 		Transports: []fw.Transport{httpTransport, grpcTransport},
 	})
 	var slowCache, failedPostgres atomic.Bool
@@ -146,14 +162,14 @@ func TestReadinessIsolationAcrossTransports(t *testing.T) {
 	}
 }
 
-func getReadiness(t *testing.T, client *http.Client, url string) (int, readinessResponse) {
+func getReadiness(t *testing.T, client *http.Client, url string) (int, readiness) {
 	t.Helper()
 	response, err := client.Get(url)
 	if err != nil {
 		t.Fatalf("readiness request: %v", err)
 	}
 	defer response.Body.Close()
-	var body readinessResponse
+	var body readiness
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}

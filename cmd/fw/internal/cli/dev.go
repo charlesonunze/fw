@@ -5,10 +5,14 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/charlesonunze/fw/internal/hotreload"
+	"github.com/charlesonunze/fw/cmd/fw/internal/hotreload"
 
 	"github.com/spf13/cobra"
 )
+
+// airRelease is the Air release that fw dev's install hint names, so every
+// machine that follows it gets the same one.
+const airRelease = "github.com/air-verse/air@v1.68.0"
 
 func newDevCommand() *cobra.Command {
 	return &cobra.Command{
@@ -23,7 +27,7 @@ func newDevCommand() *cobra.Command {
 			if err != nil {
 				cmd.PrintErrln("air is not installed. Install it with:")
 				cmd.PrintErrln()
-				cmd.PrintErrln("  go install github.com/air-verse/air@latest")
+				cmd.PrintErrln("  go install " + airRelease)
 				cmd.PrintErrln()
 				return fmt.Errorf("air not found in PATH")
 			}

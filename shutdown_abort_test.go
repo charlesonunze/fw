@@ -3,6 +3,7 @@ package fw
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -46,7 +47,7 @@ func TestShutdownAbortsUnfinishedWork(t *testing.T) {
 					return nil
 				}
 				app := New(Config{
-					Logger:          &lifecycleLogger{recorder: recorder},
+					Logger:          slog.New(&lifecycleLogger{recorder: recorder}),
 					ShutdownTimeout: 100 * time.Millisecond, FinalizationTimeout: 20 * time.Millisecond,
 				})
 				registerGraphService(t, app, &graphService{name: "postgres", recorder: recorder}, As[graphDatabase]())
@@ -151,7 +152,7 @@ func TestShutdownWaitsBeforeStoppingDependencies(t *testing.T) {
 					recorder.add("consumer finished")
 					return nil
 				}
-				app := New(Config{Logger: discardLogger{}})
+				app := New(Config{Logger: discardLogger()})
 				dependency := "stop service postgres"
 				if kind == "service" {
 					registerGraphService(t, app, &controlledService{graphService: graphService{name: "river", recorder: recorder}, run: run}, DependsOn[graphDatabase]())
@@ -192,7 +193,7 @@ func TestShutdownAbortsStopErrors(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				recorder := &eventRecorder{}
 				stopErr := errors.New("stop failed")
-				app := New(Config{Logger: discardLogger{}})
+				app := New(Config{Logger: discardLogger()})
 				registerGraphService(t, app, &graphService{name: "postgres", recorder: recorder}, As[graphDatabase]())
 				registerGraphService(t, app, &managedFinalizer{managedService: managedService{name: "observability", recorder: recorder}})
 				app.RegisterModules(&managedModule{name: "user", recorder: recorder})
@@ -239,7 +240,7 @@ func TestStartupTransportStopFailureAbortsCleanup(t *testing.T) {
 	recorder := &eventRecorder{}
 	logger := &healthTestLogger{}
 	app := New(Config{
-		Logger: logger,
+		Logger: slog.New(logger),
 		Transports: []Transport{
 			&controlledTransport{managedTransport: managedTransport{name: "http"}, stopErr: stopErr},
 			&managedTransport{name: "grpc", prepareErr: prepareErr},

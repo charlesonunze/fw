@@ -195,7 +195,7 @@ func TestOrderApplicationServices(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			app := New(Config{Logger: discardLogger{}})
+			app := New(Config{Logger: discardLogger()})
 			test.register(t, app)
 			if err := app.setup(); err != nil {
 				t.Fatalf("setup() error = %v", err)
@@ -233,7 +233,7 @@ func TestOrderApplicationServicesRandomDAGs(t *testing.T) {
 
 func TestApplicationServiceDependencyValidation(t *testing.T) {
 	t.Run("missing dependency", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphService{name: "river"}, DependsOn[graphDatabase]())
 
 		err := app.setup()
@@ -243,7 +243,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 	})
 
 	t.Run("self dependency", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphService{name: "postgres"},
 			As[graphDatabase](),
 			DependsOn[graphDatabase](),
@@ -256,7 +256,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 	})
 
 	t.Run("finalizer cannot depend on non-finalizer", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphFinalizer{graphService: graphService{name: "observability"}},
 			DependsOn[graphDatabase](),
 		)
@@ -269,7 +269,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 	})
 
 	t.Run("finalizer can depend on finalizer", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphFinalizer{graphService: graphService{name: "audit"}},
 			DependsOn[graphDatabase](),
 		)
@@ -287,7 +287,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 	})
 
 	t.Run("two service cycle", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphService{name: "river"},
 			As[graphJobs](),
 			DependsOn[graphDatabase](),
@@ -304,7 +304,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 	})
 
 	t.Run("long cycle", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		registerGraphService(t, app, &graphService{name: "scheduler"},
 			As[graphBroker](),
 			DependsOn[graphJobs](),
@@ -327,7 +327,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 
 func TestDependsOnOptionValidation(t *testing.T) {
 	t.Run("requires interface", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		err := app.RegisterService(&graphService{name: "river"}, DependsOn[*graphService]())
 		if err == nil || !strings.Contains(err.Error(), "requires an interface type") {
 			t.Fatalf("RegisterService() error = %v, want interface error", err)
@@ -335,7 +335,7 @@ func TestDependsOnOptionValidation(t *testing.T) {
 	})
 
 	t.Run("rejects duplicate dependency type", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		err := app.RegisterService(
 			&graphService{name: "river"},
 			DependsOn[graphDatabase](),
@@ -370,7 +370,7 @@ func TestApplicationServiceDependenciesControlShutdownOrder(t *testing.T) {
 		runStarted: databaseStarted,
 	}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
 	registerGraphService(t, app, database, As[graphDatabase]())
 
@@ -397,7 +397,7 @@ func TestApplicationServiceFinalizersRespectDependencyOrder(t *testing.T) {
 	recorder := &eventRecorder{}
 	dependent := &graphFinalizer{graphService: graphService{name: "audit", recorder: recorder}}
 	dependency := &graphFinalizer{graphService: graphService{name: "observability", recorder: recorder}}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
 	registerGraphService(t, app, dependency, As[graphDatabase]())
 
@@ -415,7 +415,7 @@ func TestApplicationServiceFinalizersRespectDependencyOrder(t *testing.T) {
 
 func TestApplicationServiceDependencyFailureStillClosesServices(t *testing.T) {
 	recorder := &eventRecorder{}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	registerGraphService(t, app, &graphService{name: "river", recorder: recorder}, DependsOn[graphDatabase]())
 
 	err := app.Start(context.Background())
@@ -432,7 +432,7 @@ func TestApplicationServiceDependenciesControlCloseOrderOnStartupFailure(t *test
 	var transport *managedTransport
 
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{transport},
 	})
 	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
@@ -450,7 +450,7 @@ func TestApplicationServiceDependenciesControlCloseOrderForCancelledStart(t *tes
 	dependent := &graphService{name: "river", recorder: recorder}
 	database := &graphService{name: "postgres", recorder: recorder}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
 	registerGraphService(t, app, database, As[graphDatabase]())
 
@@ -465,7 +465,7 @@ func TestApplicationServiceDependenciesControlCloseOrderForCancelledStart(t *tes
 func TestApplicationServiceDependencyCloseErrorsAreAggregated(t *testing.T) {
 	dependentCloseErr := errors.New("river close failed")
 	databaseCloseErr := errors.New("postgres close failed")
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	registerGraphService(t, app, &graphService{name: "river", closeErr: dependentCloseErr}, DependsOn[graphDatabase]())
 	registerGraphService(t, app, &graphService{name: "postgres", closeErr: databaseCloseErr}, As[graphDatabase]())
 

@@ -120,6 +120,9 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 			return err
 		}
 	}
+	if transport == ModuleTransportGRPC {
+		requireGRPCTransport(w)
+	}
 
 	fmt.Fprintf(w, "\nModule %q created at %s\n", n.Kebab, base)
 	fmt.Fprintf(w, "  package %s, type %s", n.Package, n.Pascal)
@@ -390,9 +393,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 
-	"github.com/charlesonunze/fw"
 	fwrouter "github.com/charlesonunze/fw/adapters/chi"
 	"github.com/go-chi/chi/v5"
 )
@@ -411,11 +414,11 @@ var _ fwrouter.Module = (*Module)(nil)
 // HTTPHandler serves {{ .Kebab }} requests over HTTP.
 type HTTPHandler struct {
 	service Service
-	logger  fw.Logger
+	logger  *slog.Logger
 }
 
 // NewHTTPHandler creates an HTTPHandler that logs server errors to logger.
-func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler {
+func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler {
 	return &HTTPHandler{service: service, logger: logger}
 }
 
@@ -474,9 +477,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 
-	"github.com/charlesonunze/fw"
 	fwrouter "github.com/charlesonunze/fw/adapters/gin"
 	"github.com/gin-gonic/gin"
 )
@@ -494,11 +497,11 @@ var _ fwrouter.Module = (*Module)(nil)
 // HTTPHandler serves {{ .Kebab }} requests over HTTP.
 type HTTPHandler struct {
 	service Service
-	logger  fw.Logger
+	logger  *slog.Logger
 }
 
 // NewHTTPHandler creates an HTTPHandler that logs server errors to logger.
-func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler {
+func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler {
 	return &HTTPHandler{service: service, logger: logger}
 }
 
@@ -550,8 +553,8 @@ var moduleGRPCTmpl = `package {{ .Package }}
 import (
 	"context"
 	"errors"
+	"log/slog"
 
-	"github.com/charlesonunze/fw"
 	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
 	{{ .Package }}pb "{{ .ModulePath }}/internal/modules/{{ .Dir }}/pb"
 	"google.golang.org/grpc"
@@ -570,11 +573,11 @@ var _ fwgrpc.Module = (*Module)(nil)
 type GRPCHandler struct {
 	{{ .Package }}pb.Unimplemented{{ .Pascal }}ServiceServer
 	service Service
-	logger  fw.Logger
+	logger  *slog.Logger
 }
 
 // NewGRPCHandler creates a GRPCHandler that logs server errors to logger.
-func NewGRPCHandler(service Service, logger fw.Logger) *GRPCHandler {
+func NewGRPCHandler(service Service, logger *slog.Logger) *GRPCHandler {
 	return &GRPCHandler{service: service, logger: logger}
 }
 
@@ -622,6 +625,7 @@ var moduleWiringTmpl = `package {{ .Package }}
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/charlesonunze/fw"
 )
@@ -634,7 +638,7 @@ const Name fw.ModuleName = "{{ .Kebab }}"
 // build their handlers from the service and logger it keeps.
 type Module struct {
 	service Service
-	logger  fw.Logger
+	logger  *slog.Logger
 }
 
 // New creates a {{ .Kebab }} module.

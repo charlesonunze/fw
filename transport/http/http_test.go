@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,19 +19,13 @@ import (
 	"github.com/charlesonunze/fw"
 )
 
-type testLogger struct{}
-
-func (testLogger) Info(string, ...any)     {}
-func (testLogger) Error(string, ...any)    {}
-func (testLogger) Debug(string, ...any)    {}
-func (testLogger) Warn(string, ...any)     {}
-func (l testLogger) With(...any) fw.Logger { return l }
+// testLogger returns a logger that drops everything.
+func testLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 type testRouter struct {
-	mu               sync.RWMutex
-	routes           map[string]http.HandlerFunc
-	fallback         http.Handler
-	healthRegistered bool
+	mu       sync.RWMutex
+	routes   map[string]http.HandlerFunc
+	fallback http.Handler
 }
 
 func newTestRouter() *testRouter {
@@ -63,11 +58,6 @@ func (r *testRouter) Get(path string, handler http.HandlerFunc) { r.add(http.Met
 func (r *testRouter) RegisterModules(modules []fw.Module) error {
 	return RegisterModules(modules, r)
 }
-func (r *testRouter) RegisterHealth(http.HandlerFunc, http.HandlerFunc) {
-	r.mu.Lock()
-	r.healthRegistered = true
-	r.mu.Unlock()
-}
 
 // checkingRouter is a testRouter that implements RouteChecker.
 type checkingRouter struct{ *testRouter }
@@ -94,7 +84,7 @@ func (m *testModule) RegisterRoutes(*testRouter)         { m.registrations++ }
 func testDeps(modules ...fw.Module) fw.TransportDeps {
 	return fw.TransportDeps{
 		Modules: modules,
-		Logger:  testLogger{},
+		Logger:  testLogger(),
 		Health: func(context.Context) fw.HealthReport {
 			return fw.HealthReport{Healthy: true, Modules: map[string]bool{}}
 		},
@@ -112,9 +102,6 @@ func TestPrepareUsesDefaultsAndRegistersHTTPModules(t *testing.T) {
 
 	if module.registrations != 1 {
 		t.Fatalf("route registrations = %d, want 1", module.registrations)
-	}
-	if router.healthRegistered {
-		t.Fatal("Prepare called the deprecated Adapter.RegisterHealth")
 	}
 	if transport.Name() != defaultName {
 		t.Fatalf("Name() = %q, want %q", transport.Name(), defaultName)
@@ -467,27 +454,33 @@ type logEntry struct {
 	args  map[string]any
 }
 
+// recordingLogger is a slog.Handler that records warnings and errors.
+// Attributes added through With are dropped: the tests look only at each
+// call's own.
 type recordingLogger struct {
-	testLogger
 	mu      sync.Mutex
 	entries []logEntry
 }
 
-func (l *recordingLogger) Error(msg string, args ...any) { l.add("error", msg, args) }
-func (l *recordingLogger) Warn(msg string, args ...any)  { l.add("warn", msg, args) }
-func (l *recordingLogger) With(...any) fw.Logger         { return l }
-
-func (l *recordingLogger) add(level, msg string, args []any) {
-	attrs := make(map[string]any, len(args)/2)
-	for i := 0; i+1 < len(args); i += 2 {
-		if key, ok := args[i].(string); ok {
-			attrs[key] = args[i+1]
-		}
-	}
-	l.mu.Lock()
-	l.entries = append(l.entries, logEntry{level: level, msg: msg, args: attrs})
-	l.mu.Unlock()
+func (*recordingLogger) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn
 }
+
+func (l *recordingLogger) Handle(_ context.Context, record slog.Record) error {
+	attrs := make(map[string]any, record.NumAttrs())
+	record.Attrs(func(attr slog.Attr) bool {
+		attrs[attr.Key] = attr.Value.Any()
+		return true
+	})
+	l.mu.Lock()
+	l.entries = append(l.entries, logEntry{level: strings.ToLower(record.Level.String()), msg: record.Message, args: attrs})
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *recordingLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *recordingLogger) WithGroup(string) slog.Handler { return l }
 
 func waitForLog(t *testing.T, logger *recordingLogger, msg string) {
 	t.Helper()
@@ -538,7 +531,7 @@ func TestHandlerPanicReturns500AndServerKeepsServing(t *testing.T) {
 	router.Get("/ok", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	logger := &recordingLogger{}
 	deps := testDeps()
-	deps.Logger = logger
+	deps.Logger = slog.New(logger)
 	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
 	client := &http.Client{Timeout: 2 * time.Second}
 
@@ -573,7 +566,7 @@ func TestErrAbortHandlerStillAbortsTheResponse(t *testing.T) {
 	router.Get("/abort", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
 	logger := &recordingLogger{}
 	deps := testDeps()
-	deps.Logger = logger
+	deps.Logger = slog.New(logger)
 	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
 
 	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(baseURL + "/abort")
@@ -646,7 +639,7 @@ func TestServerErrorsReachTheApplicationLogger(t *testing.T) {
 	})
 	logger := &recordingLogger{}
 	deps := testDeps()
-	deps.Logger = logger
+	deps.Logger = slog.New(logger)
 	baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
 
 	response, err := (&http.Client{Timeout: 2 * time.Second}).Get(baseURL + "/twice")
@@ -688,7 +681,7 @@ func TestUpgradeRequestPanicAbortsTheConnection(t *testing.T) {
 			})
 			logger := &recordingLogger{}
 			deps := testDeps()
-			deps.Logger = logger
+			deps.Logger = slog.New(logger)
 			baseURL := serve(t, New(router, Config{Addr: "127.0.0.1:0"}), deps)
 
 			conn, err := net.Dial("tcp", strings.TrimPrefix(baseURL, "http://"))

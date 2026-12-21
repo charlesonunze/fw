@@ -61,12 +61,10 @@ const generatedRepositoryTests = `package user
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/charlesonunze/fw"
 )
 
 func TestMemoryRepositoryOwnsCreatedValues(t *testing.T) {
@@ -141,20 +139,26 @@ func (r *resultRepository) FindByID(context.Context, string) (*User, error) {
 	return r.entity, r.err
 }
 
-// recordingLogger keeps what handlers log at error level.
+// recordingLogger is a slog.Handler that keeps what handlers log at error
+// level.
 type recordingLogger struct {
 	mu sync.Mutex
 	errors []string
 }
 
-func (*recordingLogger) Info(string, ...any) {}
-func (*recordingLogger) Debug(string, ...any) {}
-func (*recordingLogger) Warn(string, ...any) {}
-func (l *recordingLogger) With(...any) fw.Logger { return l }
-func (l *recordingLogger) Error(msg string, args ...any) {
+func (*recordingLogger) Enabled(_ context.Context, level slog.Level) bool { return level >= slog.LevelError }
+func (l *recordingLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
+func (l *recordingLogger) WithGroup(string) slog.Handler { return l }
+func (l *recordingLogger) Handle(_ context.Context, record slog.Record) error {
+	entry := record.Message
+	record.Attrs(func(attr slog.Attr) bool {
+		entry += " " + attr.String()
+		return true
+	})
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.errors = append(l.errors, fmt.Sprint(append([]any{msg}, args...)...))
+	l.errors = append(l.errors, entry)
+	return nil
 }
 
 func (l *recordingLogger) logged() []string {
@@ -184,6 +188,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -200,7 +205,7 @@ import (
 func serve(t *testing.T, repo Repository, request *http.Request) (*httptest.ResponseRecorder, []string) {
 	t.Helper()
 	logger := &recordingLogger{}
-	module := &Module{service: NewService(repo), logger: logger}
+	module := &Module{service: NewService(repo), logger: slog.New(logger)}
 	{{- if eq .Router "gin" }}
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -301,6 +306,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	userpb "example.com/app/internal/modules/user/pb"
 	"google.golang.org/grpc/codes"
@@ -331,7 +337,7 @@ func TestGRPCGetUser(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logger := &recordingLogger{}
-			handler := NewGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}), logger)
+			handler := NewGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}), slog.New(logger))
 			response, err := handler.GetUser(t.Context(), &userpb.GetUserRequest{Id: "123"})
 			if status.Code(err) != tt.code { t.Fatalf("code = %s, want %s; error=%v", status.Code(err), tt.code, err) }
 			checkLogged(t, logger.logged(), tt.logged)
@@ -350,7 +356,7 @@ func TestGRPCGetUser(t *testing.T) {
 func TestGRPCCreateUser(t *testing.T) {
 	repo := NewMemoryRepository()
 	logger := &recordingLogger{}
-	response, err := NewGRPCHandler(NewService(repo), logger).CreateUser(t.Context(), &userpb.CreateUserRequest{})
+	response, err := NewGRPCHandler(NewService(repo), slog.New(logger)).CreateUser(t.Context(), &userpb.CreateUserRequest{})
 	if err != nil { t.Fatal(err) }
 	if _, err := repo.FindByID(t.Context(), response.GetId()); err != nil {
 		t.Fatalf("created user %q isn't stored: %v", response.GetId(), err)
@@ -358,7 +364,7 @@ func TestGRPCCreateUser(t *testing.T) {
 	checkLogged(t, logger.logged(), nil)
 
 	backend := errors.New("postgres password=private")
-	handler := NewGRPCHandler(NewService(&resultRepository{err: backend}), logger)
+	handler := NewGRPCHandler(NewService(&resultRepository{err: backend}), slog.New(logger))
 	if _, err := handler.CreateUser(t.Context(), &userpb.CreateUserRequest{}); status.Code(err) != codes.Internal {
 		t.Fatalf("code = %s, want %s; error=%v", status.Code(err), codes.Internal, err)
 	}

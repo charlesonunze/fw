@@ -62,11 +62,23 @@ func TestAddTransportAddsGRPCToAnHTTPModule(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddTransport(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
 		t.Fatalf("AddTransport() error = %v", err)
+	}
+	// The first gRPC code in the project brings the protoc plugins into
+	// go.mod as tools.
+	content, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{protocGenGo, protocGenGoGRPC} {
+		if !strings.Contains(string(content), tool) {
+			t.Errorf("go.mod has no tool %s:\n%s", tool, content)
+		}
 	}
 	for _, path := range []string{
 		filepath.Join("proto", "user", "v1", "user.proto"),
@@ -136,7 +148,7 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			setup: func(t *testing.T) {
 				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), oldModule)
 			},
-			want: `module "user" has no logger field, which the new file uses: add "logger fw.Logger" to the Module struct in ` +
+			want: `module "user" has no logger field, which the new file uses: add "logger *slog.Logger" to the Module struct in ` +
 				filepath.Join("internal", "modules", "user", "user_module.go") + ` and set it in Register with "m.logger = deps.Logger"`,
 		},
 		{

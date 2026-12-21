@@ -2,7 +2,7 @@
 ## Check if goimports-reviser is installed
 if ! tool_loc="$(type -p goimports-reviser)" || [[ -z ${tool_loc} ]]; then
     echo "goimports-reviser is not installed. installing...."
-    go install -v github.com/incu6us/goimports-reviser/v3@latest
+    go install -v github.com/incu6us/goimports-reviser/v3@v3.13.2
 fi
 
 # Use full path, if we need it
@@ -12,4 +12,4 @@ if [[ -z "$GOGROUP_PATH" ]]; then
     exit 1
 fi
 
-goimports-reviser -rm-unused -set-alias -excludes './cmd,./vendor,./.git' -company-prefixes 'fw' -imports-order 'std,project,company,general,blanked,dotted' -format ./...
+goimports-reviser -rm-unused -set-alias -excludes './cmd/fw/main.go,./vendor,./.git' -company-prefixes 'fw' -imports-order 'std,project,company,general,blanked,dotted' -format ./...

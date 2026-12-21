@@ -2,6 +2,7 @@ package fwgrpc
 
 import (
 	"context"
+	"log/slog"
 	"runtime/debug"
 
 	"github.com/charlesonunze/fw"
@@ -18,30 +19,40 @@ const defaultMaxConcurrentStreams = 1000
 // ahead of Config.ServerOptions so those can override the limits. The
 // interceptors are chained, so they never conflict with interceptors the
 // caller installs.
-func defaultServerOptions(transport string, logger fw.Logger) []grpc.ServerOption {
+func defaultServerOptions(transport string, logger *slog.Logger) []grpc.ServerOption {
+	logger = logger.With("transport", transport)
 	return []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(unaryRecovery(transport, logger)),
-		grpc.ChainStreamInterceptor(streamRecovery(transport, logger)),
+		grpc.ChainUnaryInterceptor(UnaryRecovery(logger)),
+		grpc.ChainStreamInterceptor(StreamRecovery(logger)),
 		grpc.MaxConcurrentStreams(defaultMaxConcurrentStreams),
 	}
 }
 
-func unaryRecovery(transport string, logger fw.Logger) grpc.UnaryServerInterceptor {
+// UnaryRecovery returns an interceptor that recovers a panic in a unary RPC
+// handler. It logs the panic to logger with its stack, and sends the client
+// codes.Internal without the panic value. The server the transport builds
+// uses it; add it to a Config.Server you build yourself:
+//
+//	grpc.NewServer(grpc.ChainUnaryInterceptor(fwgrpc.UnaryRecovery(logger)))
+func UnaryRecovery(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (response any, err error) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				err = recoveredPanic(transport, logger, info.FullMethod, recovered)
+				err = recoveredPanic(logger, info.FullMethod, recovered)
 			}
 		}()
 		return handler(ctx, request)
 	}
 }
 
-func streamRecovery(transport string, logger fw.Logger) grpc.StreamServerInterceptor {
+// StreamRecovery is UnaryRecovery for streaming RPCs:
+//
+//	grpc.NewServer(grpc.ChainStreamInterceptor(fwgrpc.StreamRecovery(logger)))
+func StreamRecovery(logger *slog.Logger) grpc.StreamServerInterceptor {
 	return func(server any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				err = recoveredPanic(transport, logger, info.FullMethod, recovered)
+				err = recoveredPanic(logger, info.FullMethod, recovered)
 			}
 		}()
 		return handler(server, stream)
@@ -52,10 +63,9 @@ func streamRecovery(transport string, logger fw.Logger) grpc.StreamServerInterce
 // status sent to the client, which never includes the panic value. It must be
 // called from the deferred function that recovered the panic, so the stack
 // still includes the panicking frames.
-func recoveredPanic(transport string, logger fw.Logger, method string, recovered any) error {
+func recoveredPanic(logger *slog.Logger, method string, recovered any) error {
 	panicErr := &fw.PanicError{Value: recovered, Stack: debug.Stack()}
 	logger.Error("recovered panic",
-		"transport", transport,
 		"method", method,
 		"error", panicErr,
 		"stack", string(panicErr.Stack),

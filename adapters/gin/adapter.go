@@ -52,13 +52,4 @@ func (a *Adapter) HasRoute(method, pattern string) bool {
 	return false
 }
 
-// RegisterHealth exposes the HTTP transport's health handlers.
-//
-// Deprecated: Since fw v0.5.1 the HTTP transport serves its health endpoints
-// itself and does not call RegisterHealth. It remains for fw v0.5.0.
-func (a *Adapter) RegisterHealth(live, ready http.HandlerFunc) {
-	a.engine.GET("/health/live", gin.WrapF(live))
-	a.engine.GET("/health/ready", gin.WrapF(ready))
-}
-
 var _ fwhttp.Adapter = (*Adapter)(nil)

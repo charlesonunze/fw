@@ -3,6 +3,7 @@ package fw
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -126,38 +127,40 @@ func (s *managedFinalizer) Finalize(ctx context.Context) error {
 	return s.finalizeErr
 }
 
+// lifecycleLogger is a slog.Handler that adds the shutdown entries and the
+// final state change to the order of events.
 type lifecycleLogger struct {
 	recorder *eventRecorder
 }
 
-func (l *lifecycleLogger) Info(msg string, args ...any) {
-	switch msg {
-	case "shutdown complete":
+func (*lifecycleLogger) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *lifecycleLogger) Handle(_ context.Context, record slog.Record) error {
+	switch {
+	case record.Level == slog.LevelInfo && record.Message == "shutdown complete":
 		l.recorder.add("log shutdown complete")
-	case "application state changed":
-		for i := 0; i+1 < len(args); i += 2 {
-			key, keyOK := args[i].(string)
-			value, valueOK := args[i+1].(string)
-			if keyOK && valueOK && key == "to" && value == appStateClosed.String() {
+	case record.Level == slog.LevelError && record.Message == "shutdown incomplete":
+		l.recorder.add("log shutdown incomplete")
+	case record.Level == slog.LevelInfo && record.Message == "application state changed":
+		record.Attrs(func(attr slog.Attr) bool {
+			if attr.Key != "to" || attr.Value.Kind() != slog.KindString {
+				return true
+			}
+			switch attr.Value.String() {
+			case appStateClosed.String():
 				l.recorder.add("log state closed")
-				return
-			}
-			if keyOK && valueOK && key == "to" && value == appStateAborted.String() {
+			case appStateAborted.String():
 				l.recorder.add("log state aborted")
-				return
 			}
-		}
+			return false
+		})
 	}
+	return nil
 }
 
-func (l *lifecycleLogger) Error(msg string, _ ...any) {
-	if msg == "shutdown incomplete" {
-		l.recorder.add("log shutdown incomplete")
-	}
-}
-func (*lifecycleLogger) Debug(string, ...any) {}
-func (*lifecycleLogger) Warn(string, ...any)  {}
-func (l *lifecycleLogger) With(...any) Logger { return l }
+func (l *lifecycleLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *lifecycleLogger) WithGroup(string) slog.Handler { return l }
 
 func (s *managedService) Name() string               { return s.name }
 func (*managedService) Health(context.Context) error { return nil }
@@ -188,7 +191,7 @@ func TestStartAndStopCoordinateComponentLifecycle(t *testing.T) {
 	serviceStarted := make(chan struct{})
 	module := &managedModule{name: "todo", recorder: recorder, runStarted: moduleStarted}
 	service := &managedService{name: "postgres", recorder: recorder, runStarted: serviceStarted}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	if err := app.RegisterService(service); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
@@ -224,7 +227,7 @@ func TestRunnerFailureStopsApplicationAndPropagates(t *testing.T) {
 	recorder := &eventRecorder{}
 	module := &managedModule{name: "notification", recorder: recorder, runErr: runErr}
 	service := &managedService{name: "rabbitmq", recorder: recorder}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	if err := app.RegisterService(service); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
@@ -253,7 +256,7 @@ func TestStopDuringStartupCancelsModuleInit(t *testing.T) {
 		initStarted: initStarted,
 		blockInit:   true,
 	}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(module)
 
 	startDone := make(chan error, 1)
@@ -283,7 +286,7 @@ func TestTransportPreparationFailureDoesNotStartRunners(t *testing.T) {
 		runnerStarted: &runnerStarted,
 	}
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{&managedTransport{name: "http", prepareErr: prepareErr}},
 	})
 	app.RegisterModules(module)
@@ -304,7 +307,7 @@ func TestContextCancellationGracefullyStopsTransports(t *testing.T) {
 	httpStopped := make(chan struct{})
 	grpcStopped := make(chan struct{})
 	app := New(Config{
-		Logger: discardLogger{},
+		Logger: discardLogger(),
 		Transports: []Transport{
 			&managedTransport{name: "http", runStarted: httpRun, stopped: httpStopped},
 			&managedTransport{name: "grpc", runStarted: grpcRun, stopped: grpcStopped},
@@ -334,7 +337,7 @@ func TestTransportFailureStopsApplicationAndPropagates(t *testing.T) {
 	runErr := errors.New("listener failed")
 	stopped := make(chan struct{})
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{&managedTransport{name: "http", runErr: runErr, stopped: stopped}},
 	})
 
@@ -353,7 +356,7 @@ func TestReadinessIsUnavailableWhileStopping(t *testing.T) {
 		stopStarted:   stopStarted,
 		releaseStop:   releaseStop,
 	}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(module)
 
 	startDone := make(chan error, 1)
@@ -459,7 +462,7 @@ func TestLifecycleAggregatesRunnerAndCloseErrors(t *testing.T) {
 		closeErr: serviceCloseErr,
 	}
 	logger := &healthTestLogger{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	if err := app.RegisterService(service); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
@@ -492,7 +495,7 @@ func TestFinalizerRunsAfterLifecycleLogsAndBlocksStop(t *testing.T) {
 		finalizeStarted: finalizeStarted,
 		releaseFinalize: releaseFinalize,
 	}
-	app := New(Config{Logger: &lifecycleLogger{recorder: recorder}})
+	app := New(Config{Logger: slog.New(&lifecycleLogger{recorder: recorder})})
 	if err := app.RegisterService(finalizer); err != nil {
 		t.Fatalf("RegisterService(finalizer) error = %v", err)
 	}
@@ -572,7 +575,7 @@ func TestFinalizerReceivesReservedShutdownContext(t *testing.T) {
 					finalizeBudget: make(chan time.Duration, 1),
 				}
 				app := New(Config{
-					Logger:              discardLogger{},
+					Logger:              discardLogger(),
 					ShutdownTimeout:     tt.shutdownTimeout,
 					FinalizationTimeout: tt.finalizationTimeout,
 				})
@@ -635,7 +638,7 @@ func TestFinalizationTimeoutCapsTerminalPhase(t *testing.T) {
 				recorder := &eventRecorder{}
 				ctxErrors := make(chan error, 2)
 				app := New(Config{
-					Logger:              discardLogger{},
+					Logger:              discardLogger(),
 					ShutdownTimeout:     tt.shutdownTimeout,
 					FinalizationTimeout: 40 * time.Millisecond,
 				})
@@ -698,7 +701,7 @@ func TestStartupStopFailureSkipsFinalization(t *testing.T) {
 			finalizeBudget: make(chan time.Duration, 1),
 		}
 		app := New(Config{
-			Logger:              discardLogger{},
+			Logger:              discardLogger(),
 			Transports:          []Transport{&managedTransport{name: "http", prepareErr: prepareErr}},
 			ShutdownTimeout:     200 * time.Millisecond,
 			FinalizationTimeout: 80 * time.Millisecond,
@@ -731,7 +734,7 @@ func TestStopCancellationReachesFinalizer(t *testing.T) {
 			finalizeStarted: make(chan struct{}),
 			releaseFinalize: make(chan struct{}),
 		}
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		if err := app.RegisterService(finalizer); err != nil {
 			t.Fatal(err)
 		}
@@ -768,7 +771,7 @@ func TestFinalizerErrorsAreAggregated(t *testing.T) {
 		finalizeCtxErr: make(chan error, 1),
 	}
 	logger := &healthTestLogger{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	if err := app.RegisterService(service); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
@@ -794,7 +797,7 @@ func TestLifecycleLogsStateTransitions(t *testing.T) {
 	logger := &healthTestLogger{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 
 	if err := app.Start(ctx); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -821,7 +824,7 @@ func TestLifecycleLogsStateTransitions(t *testing.T) {
 }
 
 func TestLifecycleRejectsInvalidCalls(t *testing.T) {
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	if err := app.Stop(context.Background()); err == nil || !strings.Contains(err.Error(), "has not been started") {
 		t.Fatalf("Stop() before Start error = %v", err)
 	}

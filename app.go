@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,7 @@ type App struct {
 	optionalReadiness   map[string]struct{}
 	transports          []Transport
 	health              *healthEvaluator
-	logger              Logger
+	logger              *slog.Logger
 	services            *ServiceRegistry
 	moduleScopes        map[ModuleName]*ServiceRegistry
 	shutdownTimeout     time.Duration
@@ -44,10 +45,10 @@ type App struct {
 	ready         atomic.Bool
 }
 
-// Config configures an App. Logger defaults to a JSON slog logger, and an empty
-// Transports slice creates a worker-only application.
+// Config configures an App. Logger defaults to JSON on stdout at info level,
+// and an empty Transports slice creates a worker-only application.
 type Config struct {
-	Logger     Logger
+	Logger     *slog.Logger
 	Transports []Transport
 	// ShutdownTimeout bounds cooperative shutdown. Zero defaults to 30 seconds.
 	ShutdownTimeout time.Duration
@@ -127,15 +128,16 @@ func (a *App) RegisterService(svc Service, options ...RegistrationOption) error 
 
 // RegisterModules adds modules to the app. Argument order does not control
 // lifecycle order; fw derives that from each module's Imports declaration.
-// Call RegisterModules before Start: afterwards it panics, because the modules
-// would never be started or closed. It is safe for concurrent use.
-func (a *App) RegisterModules(modules ...Module) {
+// Call RegisterModules before Start: afterwards it returns an error, because
+// the modules would never be started or closed. It is safe for concurrent use.
+func (a *App) RegisterModules(modules ...Module) error {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
 	if a.state != appStateNew {
-		panic(fmt.Sprintf("fw: RegisterModules called after Start (application is %s)", a.state))
+		return fmt.Errorf("fw: register modules: application is %s; register modules before Start", a.state)
 	}
 	a.modules = append(a.modules, modules...)
+	return nil
 }
 
 func (a *App) ensureLogger() {

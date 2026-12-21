@@ -1,15 +1,19 @@
 package generator
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 type protoData struct {
@@ -203,6 +207,10 @@ func goPackagePath(content []byte) string {
 // staging directory first, and fw checks every path it wrote before copying
 // any of them into the project.
 func runProtoc(w io.Writer, modPath string, protoFiles []string) (err error) {
+	plugins, err := protocPluginFlags(w)
+	if err != nil {
+		return err
+	}
 	stage, err := os.MkdirTemp("", "fw-protoc-*")
 	if err != nil {
 		return fmt.Errorf("create protobuf staging directory: %w", err)
@@ -214,13 +222,13 @@ func runProtoc(w io.Writer, modPath string, protoFiles []string) (err error) {
 	}()
 
 	// protoc names input files relative to the include path.
-	args := []string{
-		"--go_out=" + stage,
-		"--go_opt=module=" + modPath,
-		"--go-grpc_out=" + stage,
-		"--go-grpc_opt=module=" + modPath,
+	args := append(plugins,
+		"--go_out="+stage,
+		"--go_opt=module="+modPath,
+		"--go-grpc_out="+stage,
+		"--go-grpc_opt=module="+modPath,
 		"-I", "proto",
-	}
+	)
 	for _, file := range protoFiles {
 		relative, err := filepath.Rel("proto", file)
 		if err != nil {
@@ -271,21 +279,85 @@ func runProtoc(w io.Writer, modPath string, protoFiles []string) (err error) {
 	return nil
 }
 
+// checkProtoTools reports an error unless protoc is installed. fw runs the
+// Go plugins through go tool, from the project's go.mod.
 func checkProtoTools() error {
-	tools := []string{"protoc", "protoc-gen-go", "protoc-gen-go-grpc"}
-	var missing []string
-	for _, tool := range tools {
-		if _, err := exec.LookPath(tool); err != nil {
-			missing = append(missing, tool)
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf(
-			"missing protobuf tools: %s; install protoc and run 'go install google.golang.org/protobuf/cmd/protoc-gen-go@latest' and 'go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest'",
-			strings.Join(missing, ", "),
-		)
+	if _, err := exec.LookPath("protoc"); err != nil {
+		return errors.New("missing protoc: install it from https://protobuf.dev/installation/ (fw runs protoc-gen-go and protoc-gen-go-grpc from go.mod)")
 	}
 	return nil
+}
+
+// The protoc plugins fw generates Go code with. They run through go tool, so
+// their versions come from the project's go.mod.
+const (
+	protocGenGo     = "google.golang.org/protobuf/cmd/protoc-gen-go"
+	protocGenGoGRPC = "google.golang.org/grpc/cmd/protoc-gen-go-grpc"
+	// protocGenGoGRPCVersion is the protoc-gen-go-grpc release a project
+	// starts with: the one fw's tests run.
+	protocGenGoGRPCVersion = "v1.6.1"
+)
+
+// protocPluginFlags returns protoc's --plugin flags for protoc-gen-go and
+// protoc-gen-go-grpc, built by go tool at the versions in the go.mod of the
+// project in the current directory. A project that lacks them gets them as
+// tool directives first: protoc-gen-go at the version of the protobuf
+// runtime the project already uses, so the code it generates matches that
+// runtime, and protoc-gen-go-grpc at the release fw is tested with.
+func protocPluginFlags(w io.Writer) ([]string, error) {
+	content, err := os.ReadFile("go.mod")
+	if err != nil {
+		return nil, fmt.Errorf("read go.mod: %w", err)
+	}
+	file, err := modfile.Parse("go.mod", content, nil)
+	if err != nil {
+		return nil, fmt.Errorf("parse go.mod: %w", err)
+	}
+	have := map[string]bool{}
+	for _, tool := range file.Tool {
+		have[tool.Path] = true
+	}
+	var add, names []string
+	for _, tool := range []string{protocGenGo, protocGenGoGRPC} {
+		if !have[tool] {
+			add = append(add, tool+"@"+protocPluginVersion(tool))
+			names = append(names, path.Base(tool))
+		}
+	}
+	if len(add) > 0 {
+		fmt.Fprintf(w, "  edit   go mod (tool %s)\n", strings.Join(names, ", "))
+		if err := runGo(".", append([]string{"get", "-tool"}, add...)...); err != nil {
+			return nil, fmt.Errorf("add the protoc plugins to go.mod: %w", err)
+		}
+	}
+	var flags []string
+	for _, tool := range []string{protocGenGo, protocGenGoGRPC} {
+		name := path.Base(tool)
+		cmd := exec.Command("go", "tool", "-n", name)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("build %s with go tool: %w: %s", name, err, strings.TrimSpace(stderr.String()))
+		}
+		flags = append(flags, "--plugin="+name+"="+strings.TrimSpace(string(output)))
+	}
+	return flags, nil
+}
+
+// protocPluginVersion returns the version a project starts with for a protoc
+// plugin its go.mod lacks.
+func protocPluginVersion(tool string) string {
+	if tool == protocGenGoGRPC {
+		return protocGenGoGRPCVersion
+	}
+	// protoc-gen-go is in the protobuf runtime's module: keep the version the
+	// project already builds with, if it has one.
+	output, err := exec.Command("go", "list", "-m", "-f", "{{ .Version }}", "google.golang.org/protobuf").Output()
+	if version := strings.TrimSpace(string(output)); err == nil && version != "" {
+		return version
+	}
+	return "latest"
 }
 
 var protoFileTmpl = `syntax = "proto3";

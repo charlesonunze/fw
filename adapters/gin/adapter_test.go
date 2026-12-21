@@ -3,6 +3,7 @@ package gin
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -112,22 +113,6 @@ func TestRegisterModulesRejectsMismatchBeforeMutatingEngine(t *testing.T) {
 	}
 }
 
-func TestRegisterHealth(t *testing.T) {
-	gingonic.SetMode(gingonic.TestMode)
-	adapter := NewAdapter(gingonic.New())
-	adapter.RegisterHealth(
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
-		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
-	)
-	for path, want := range map[string]int{"/health/live": 200, "/health/ready": 503} {
-		response := httptest.NewRecorder()
-		adapter.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		if response.Code != want {
-			t.Errorf("%s = %d, want %d", path, response.Code, want)
-		}
-	}
-}
-
 func TestRegisterModulesRequiresEngine(t *testing.T) {
 	for _, adapter := range []*Adapter{nil, {}, NewAdapter(nil)} {
 		if err := adapter.RegisterModules(nil); err == nil {
@@ -138,18 +123,10 @@ func TestRegisterModulesRequiresEngine(t *testing.T) {
 
 var _ Module = (*nativeModule)(nil)
 
-type nopLogger struct{}
-
-func (nopLogger) Info(string, ...any)     {}
-func (nopLogger) Error(string, ...any)    {}
-func (nopLogger) Debug(string, ...any)    {}
-func (nopLogger) Warn(string, ...any)     {}
-func (l nopLogger) With(...any) fw.Logger { return l }
-
 func transportDeps(modules ...fw.Module) fw.TransportDeps {
 	return fw.TransportDeps{
 		Modules: modules,
-		Logger:  nopLogger{},
+		Logger:  slog.New(slog.DiscardHandler),
 		Health: func(context.Context) fw.HealthReport {
 			return fw.HealthReport{Healthy: true}
 		},

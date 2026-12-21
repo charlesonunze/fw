@@ -73,7 +73,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		`const Name fw.ModuleName = "user"`,
 		"func (m *Module) Imports() []fw.ModuleName",
 		"service Service",
-		"logger  fw.Logger",
+		"logger  *slog.Logger",
 		"func (m *Module) Register(deps *fw.Deps) error",
 		"m.logger = deps.Logger",
 		"fw.As[Service]()",
@@ -118,7 +118,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		`r.Route("/user", func(r chi.Router) {`,
 		`r.Post("/", h.Create)`,
 		`r.Get("/{id}", h.GetByID)`,
-		"func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler",
+		"func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated HTTP handler missing %q:\n%s", declaration, handler)
@@ -226,6 +226,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
 
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
@@ -259,7 +260,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	}
 	for _, declaration := range []string{
 		"type GRPCHandler struct",
-		"func NewGRPCHandler(service Service, logger fw.Logger) *GRPCHandler",
+		"func NewGRPCHandler(service Service, logger *slog.Logger) *GRPCHandler",
 		"func (m *Module) RegisterGRPC(server *grpc.Server)",
 		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
 		"func (h *GRPCHandler) CreateUser(",
@@ -327,8 +328,8 @@ func TestNewModuleGRPCChecksToolsBeforeCreatingFiles(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
-	if err == nil || !strings.Contains(err.Error(), "missing protobuf tools") {
-		t.Fatalf("NewModule() error = %v, want missing tools error", err)
+	if err == nil || !strings.Contains(err.Error(), "missing protoc") {
+		t.Fatalf("NewModule() error = %v, want missing protoc error", err)
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("module directories created without protobuf tools; stat error = %v", err)

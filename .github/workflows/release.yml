@@ -6,6 +6,8 @@ on:
       - 'v*.*.*'
       - 'adapters/chi/v*.*.*'
       - 'adapters/gin/v*.*.*'
+      - 'transport/grpc/v*.*.*'
+      - 'cmd/fw/v*.*.*'
 
 permissions:
   contents: write
@@ -16,26 +18,23 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       directory: ${{ steps.release.outputs.directory }}
-      make_latest: ${{ steps.release.outputs.make_latest }}
-      release_name: ${{ steps.release.outputs.release_name }}
+      github_release: ${{ steps.release.outputs.github_release }}
     steps:
       - name: Resolve module from tag
         id: release
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          # A release tags every module with one version. Only the root
+          # tag creates the GitHub release, whose notes cover them all.
+          version='v[0-9]+\.[0-9]+\.[0-9]+'
+          module_tag="^(adapters/chi|adapters/gin|transport/grpc|cmd/fw)/${version}$"
+          if [[ "$TAG" =~ ^${version}$ ]]; then
             echo "directory=." >> "$GITHUB_OUTPUT"
-            echo "make_latest=true" >> "$GITHUB_OUTPUT"
-            echo "release_name=fw $TAG" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG" =~ ^adapters/chi/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "directory=adapters/chi" >> "$GITHUB_OUTPUT"
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            echo "release_name=Chi router adapter ${TAG##*/}" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG" =~ ^adapters/gin/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "directory=adapters/gin" >> "$GITHUB_OUTPUT"
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            echo "release_name=Gin router adapter ${TAG##*/}" >> "$GITHUB_OUTPUT"
+            echo "github_release=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ $module_tag ]]; then
+            echo "directory=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+            echo "github_release=false" >> "$GITHUB_OUTPUT"
           else
             echo "Unsupported release tag: $TAG" >&2
             exit 1
@@ -51,18 +50,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ needs.configure.outputs.directory }}/go.mod
-          cache: true
+          # The root module has no requirements, so it has no go.sum.
+          cache: ${{ needs.configure.outputs.directory != '.' }}
           cache-dependency-path: ${{ needs.configure.outputs.directory }}/go.sum
 
       - name: Vet, build, and test
         env:
           MODULE_DIRECTORY: ${{ needs.configure.outputs.directory }}
         run: |
-          if [[ "$MODULE_DIRECTORY" == "." ]]; then
-            cd "$MODULE_DIRECTORY"
-          else
+          cd "$MODULE_DIRECTORY"
+          # A module that builds against the local fw is tested against the
+          # fw release it requires instead.
+          if grep -q '^replace github.com/charlesonunze/fw =>' go.mod; then
             release_directory=$(mktemp -d)
-            cp -R "$MODULE_DIRECTORY/." "$release_directory"
+            cp -R . "$release_directory"
             cd "$release_directory"
             go mod edit -dropreplace=github.com/charlesonunze/fw
             go mod download github.com/charlesonunze/fw
@@ -74,13 +75,25 @@ jobs:
           go test -race -count=1 ./...
 
       - name: Build and smoke-test CLI
-        if: needs.configure.outputs.directory == '.'
+        if: needs.configure.outputs.directory == 'cmd/fw'
+        working-directory: cmd/fw
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          go build -o "$RUNNER_TEMP/fw" ./cmd/fw
+          go build -o "$RUNNER_TEMP/fw" .
           "$RUNNER_TEMP/fw" --help
+          # A build at the tag must report the tag's version, which the CLI
+          # pins in the projects it generates.
+          want="fw ${TAG##*/}"
+          got=$("$RUNNER_TEMP/fw" version)
+          if [[ "$got" != "$want" ]]; then
+            echo "fw version printed '$got', want '$want'" >&2
+            exit 1
+          fi
 
   release:
     name: Create GitHub Release
+    if: needs.configure.outputs.github_release == 'true'
     runs-on: ubuntu-latest
     needs: [configure, test]
     steps:
@@ -90,6 +103,6 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          name: ${{ needs.configure.outputs.release_name }}
+          name: fw ${{ github.ref_name }}
           generate_release_notes: true
-          make_latest: ${{ needs.configure.outputs.make_latest }}
+          make_latest: true
