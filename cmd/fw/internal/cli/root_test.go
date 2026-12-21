@@ -8,7 +8,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
 )
+
+func TestVersionCommandAndFlag(t *testing.T) {
+	want := "fw " + generator.CLIVersion() + "\n"
+	for _, args := range [][]string{{"version"}, {"--version"}} {
+		cmd := newRootCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("fw %s error = %v", strings.Join(args, " "), err)
+		}
+		if out.String() != want {
+			t.Errorf("fw %s printed %q, want %q", strings.Join(args, " "), out.String(), want)
+		}
+	}
+}
 
 func TestCommandFlagsAreIndependent(t *testing.T) {
 	tests := []struct {

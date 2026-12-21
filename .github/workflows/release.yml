@@ -77,9 +77,19 @@ jobs:
       - name: Build and smoke-test CLI
         if: needs.configure.outputs.directory == 'cmd/fw'
         working-directory: cmd/fw
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           go build -o "$RUNNER_TEMP/fw" .
           "$RUNNER_TEMP/fw" --help
+          # A build at the tag must report the tag's version, which the CLI
+          # pins in the projects it generates.
+          want="fw ${TAG##*/}"
+          got=$("$RUNNER_TEMP/fw" version)
+          if [[ "$got" != "$want" ]]; then
+            echo "fw version printed '$got', want '$want'" >&2
+            exit 1
+          fi
 
   release:
     name: Create GitHub Release
