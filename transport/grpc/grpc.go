@@ -32,7 +32,8 @@ type Module interface {
 // or keepalive settings, and override the limits.
 //
 // A provided Server is used as it is: the transport adds nothing to it, and
-// setting ServerOptions as well is an error.
+// setting ServerOptions as well is an error. Give it UnaryRecovery and
+// StreamRecovery to recover panics as the built server does.
 type Config struct {
 	Name          string
 	Addr          string
