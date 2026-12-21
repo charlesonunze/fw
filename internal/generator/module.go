@@ -552,6 +552,7 @@ import (
 	"errors"
 
 	"github.com/charlesonunze/fw"
+	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
 	{{ .Package }}pb "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -562,6 +563,8 @@ import (
 func (m *Module) RegisterGRPC(server *grpc.Server) {
 	{{ .Package }}pb.Register{{ .Pascal }}ServiceServer(server, NewGRPCHandler(m.service, m.logger))
 }
+
+var _ fwgrpc.Module = (*Module)(nil)
 
 // GRPCHandler serves {{ .Kebab }} requests over gRPC.
 type GRPCHandler struct {
