@@ -112,22 +112,26 @@ func writeProto(w io.Writer, proto renderedFile, pbOut string) (err error) {
 	if err := writeFileExclusive(proto.path, proto.content, 0o644); err != nil {
 		return err
 	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		if removeErr := os.Remove(proto.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, fmt.Errorf("remove incomplete proto file %s: %w", proto.path, removeErr))
-			return
-		}
-		versionDir := filepath.Dir(proto.path)
-		_ = os.Remove(versionDir)
-		_ = os.Remove(filepath.Dir(versionDir))
-	}()
+	defer removeProtoOnError(proto.path, &err)
 	if err := runProtoc(w, proto.path, pbOut); err != nil {
 		return fmt.Errorf("generate Go code from %s: %w", proto.path, err)
 	}
 	return nil
+}
+
+// removeProtoOnError removes a proto file that fw wrote if *result is an
+// error, and the directories it was written into if nothing else is in them.
+func removeProtoOnError(path string, result *error) {
+	if *result == nil {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		*result = errors.Join(*result, fmt.Errorf("remove incomplete proto file %s: %w", path, err))
+		return
+	}
+	versionDir := filepath.Dir(path)
+	_ = os.Remove(versionDir)
+	_ = os.Remove(filepath.Dir(versionDir))
 }
 
 // GenerateProto runs protoc on every proto/<package>/v1/<package>.proto.

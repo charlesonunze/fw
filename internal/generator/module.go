@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -79,6 +80,23 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		}
 	}
 
+	// Add the module to the modules file in memory, so a file that fw can't
+	// update is known before anything is written.
+	importPath := modPath + "/internal/modules/" + n.Package
+	existing, err := readModulesFile()
+	if err != nil {
+		return err
+	}
+	var listed []byte  // the modules file with the module added
+	var unlisted error // why fw can't add the module to it
+	switch {
+	case existing == nil:
+	case !existing.regular:
+		unlisted = errors.New("it isn't a regular file")
+	default:
+		listed, unlisted = addToModulesFile(existing.content, importPath, n.Package)
+	}
+
 	base := moduleDir(n)
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
 		return err
@@ -94,6 +112,13 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		if err = writeProto(w, proto, pbOut); err != nil {
 			return err
 		}
+		defer removeProtoOnError(proto.path, &err)
+	}
+	if listed != nil {
+		fmt.Fprintf(w, "  update %s\n", modulesFile)
+		if err = writeFileAtomic(modulesFile, listed, existing.mode); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintf(w, "\nModule %q created at %s\n", n.Kebab, base)
@@ -101,9 +126,17 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 	if transport == ModuleTransportHTTP {
 		fmt.Fprintf(w, ", route /%s", n.Kebab)
 	}
-	fmt.Fprintf(w, "\n\nDon't forget to register it in cmd/main.go:\n\n")
-	fmt.Fprintf(w, "  import \"%s/internal/modules/%s\"\n\n", modPath, n.Package)
-	fmt.Fprintf(w, "  app.RegisterModules(\n    %s.New(),\n  )\n\n", n.Package)
+	fmt.Fprintf(w, "\n\n")
+	switch {
+	case existing == nil:
+		fmt.Fprintf(w, "Don't forget to register it in cmd/main.go:\n\n")
+		fmt.Fprintf(w, "  import %q\n\n", importPath)
+		fmt.Fprintf(w, "  app.RegisterModules(\n    %s.New(),\n  )\n\n", n.Package)
+	case unlisted != nil && !errors.Is(unlisted, errAlreadyImported):
+		fmt.Fprintf(w, "fw couldn't add it to %s, because %v. Add it by hand:\n\n", modulesFile, unlisted)
+		fmt.Fprintf(w, "  import %q\n\n", importPath)
+		fmt.Fprintf(w, "  %s.New(),\n\n", n.Package)
+	}
 	if transport == ModuleTransportGRPC {
 		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
 		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")

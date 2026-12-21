@@ -10,9 +10,10 @@ import (
 )
 
 // TestGeneratedProjectsCompile generates modules and services with tricky
-// valid names, adds transports to two modules, wires everything into
+// valid names, adds transports to two modules, wires the services into
 // cmd/main.go exactly as the CLI's output says, then builds, vets and tests
-// the project. It guards every template.
+// the project. fw generate module registers modules itself, through the
+// modules file. It guards every template.
 func TestGeneratedProjectsCompile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping generated project compilation in short mode")
@@ -44,7 +45,6 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 			}
 			t.Chdir(filepath.Join(workspace, "app"))
 
-			var imports, code []string
 			for _, module := range modules {
 				if module.transport == ModuleTransportGRPC && protoErr != nil {
 					t.Logf("skipping gRPC module %s: %v", module.name, protoErr)
@@ -54,8 +54,9 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 				if err := NewModule(&output, module.name, modulePath, ModuleConfig{Transport: module.transport}); err != nil {
 					t.Fatalf("NewModule(%q) error = %v", module.name, err)
 				}
-				importLine, lines := wiringFromOutput(t, output.String())
-				imports, code = append(imports, importLine), append(code, lines...)
+				if !strings.Contains(output.String(), "  update "+modulesFile+"\n") {
+					t.Fatalf("NewModule(%q) didn't add the module to %s:\n%s", module.name, modulesFile, output.String())
+				}
 			}
 			// Add a transport to a module without one, and another to a
 			// module that has one, as fw generate transport does.
@@ -67,6 +68,7 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 					t.Fatalf("AddTransport(category, grpc) error = %v", err)
 				}
 			}
+			var imports, code []string
 			for _, service := range services {
 				var output bytes.Buffer
 				if err := NewService(&output, service, modulePath); err != nil {

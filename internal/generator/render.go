@@ -64,8 +64,10 @@ func writeRendered(w io.Writer, files []renderedFile) error {
 }
 
 // checkNewName rejects a name for a new module or service when Go couldn't
-// import its package, when cmd/main.go couldn't import it beside its own
-// names, or when the other kind already has a package with that name.
+// import its package, or when the file that registers it couldn't import it
+// beside its own names. Modules are registered in the modules file, and
+// services in cmd/main.go. In a project without a modules file, both are
+// registered in cmd/main.go, so a module and a service can't share a name.
 func checkNewName(input string, n names, modPath, kind string) error {
 	switch {
 	case n.Package == "main" || n.Package == "init":
@@ -80,12 +82,26 @@ func checkNewName(input string, n names, modPath, kind string) error {
 		return fmt.Errorf("invalid name %q: Go won't import package %s: %w", input, n.Package, err)
 	}
 
-	reserved, err := mainNames()
+	existing, err := readModulesFile()
+	if err != nil {
+		return err
+	}
+	registeredIn := filepath.Join("cmd", "main.go")
+	var reserved map[string]bool
+	if kind == kindModule && existing != nil {
+		registeredIn = modulesFile
+		reserved, err = modulesFileNames(existing, importPath)
+	} else {
+		reserved, err = mainNames()
+	}
 	if err != nil {
 		return err
 	}
 	if reserved[n.Package] {
-		return fmt.Errorf("invalid name %q: cmd/main.go already uses the name %s, so it couldn't import the %s", input, n.Package, kind)
+		return fmt.Errorf("invalid name %q: %s already uses the name %s, so it couldn't import the %s", input, registeredIn, n.Package, kind)
+	}
+	if existing != nil {
+		return nil
 	}
 
 	other := kindService

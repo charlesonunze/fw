@@ -87,7 +87,9 @@ func TestNewServiceRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 	}
 }
 
-func TestModuleAndServiceCannotShareAPackage(t *testing.T) {
+// In a project without a modules file, cmd/main.go imports modules and
+// services, so they can't share a package name.
+func TestModuleAndServiceCannotShareAPackageWithoutAModulesFile(t *testing.T) {
 	t.Run("service after module", func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
@@ -123,7 +125,7 @@ func TestMainNamesComeFromBothMainTemplates(t *testing.T) {
 	}
 	for _, name := range []string{
 		"main", "context", "log", "os", "signal", "syscall", "fw", "fwhttp", "fwrouter",
-		"chi", "gin", "ctx", "cancel", "router", "httpTransport", "app", "fwgrpc", "grpc",
+		"chi", "gin", "ctx", "cancel", "router", "httpTransport", "app", "fwgrpc", "grpc", "modules",
 	} {
 		if !reserved[name] {
 			t.Errorf("mainNames() is missing %q", name)
