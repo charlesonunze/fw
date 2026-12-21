@@ -18,22 +18,21 @@ type protoData struct {
 }
 
 // NewProto scaffolds a .proto file for an existing module and generates its
-// Go code. The module's const Name supplies the words of its type names.
+// Go code. The module's own code supplies its names: its package, and the
+// type its Service creates.
 func NewProto(w io.Writer, name, modPath string) (err error) {
-	n, err := parseName(name)
-	if err != nil {
+	if _, err := parseName(name); err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
-
-	protoFile, pbOut := protoPaths(n)
-	if err := checkProtoFileAbsent(n, protoFile); err != nil {
+	n, err := existingModule(name)
+	if err != nil {
 		return err
 	}
-	n, err = moduleNames(name)
-	if err != nil {
+	protoFile, pbOut := protoPaths(n)
+	if err := checkProtoFileAbsent(n, protoFile); err != nil {
 		return err
 	}
 	if err := checkProtoTools(); err != nil {
@@ -293,7 +292,7 @@ var protoFileTmpl = `syntax = "proto3";
 
 package {{ .Package }}.v1;
 
-option go_package = "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb;{{ .Package }}pb";
+option go_package = "{{ .ModulePath }}/internal/modules/{{ .Dir }}/pb;{{ .Package }}pb";
 
 // {{ .Pascal }}Service manages {{ .Kebab }} records.
 service {{ .Pascal }}Service {

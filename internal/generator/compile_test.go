@@ -68,6 +68,16 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 					t.Fatalf("AddTransport(category, grpc) error = %v", err)
 				}
 			}
+			// Add transports to a module that its author has reworked.
+			renameModuleByHand(t, modulePath)
+			if err := AddTransport(io.Discard, "shipping", modulePath, ModuleConfig{Transport: ModuleTransportHTTP}); err != nil {
+				t.Fatalf("AddTransport(shipping, http) error = %v", err)
+			}
+			if protoErr == nil {
+				if err := AddTransport(io.Discard, "shipping", modulePath, ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
+					t.Fatalf("AddTransport(shipping, grpc) error = %v", err)
+				}
+			}
 			var imports, code []string
 			for _, service := range services {
 				var output bytes.Buffer
@@ -90,6 +100,51 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// renameModuleByHand generates a module and reworks it as its author might:
+// the directory becomes shipping while the package stays shipment, the
+// files lose their prefix, the type Shipment becomes Parcel, and const Name
+// changes. Commands that work on the module must read all of that from its
+// code.
+func renameModuleByHand(t *testing.T, modulePath string) {
+	t.Helper()
+	if err := NewModule(io.Discard, "shipment", modulePath, ModuleConfig{Transport: ModuleTransportNone}); err != nil {
+		t.Fatalf("NewModule(shipment) error = %v", err)
+	}
+	from, to := filepath.Join("internal", "modules", "shipment"), filepath.Join("internal", "modules", "shipping")
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacer := strings.NewReplacer(
+		"Shipment", "Parcel",
+		`Name fw.ModuleName = "shipment"`, `Name fw.ModuleName = "shipping-v2"`,
+		modulePath+"/internal/modules/shipment", modulePath+"/internal/modules/shipping",
+	)
+	for _, entry := range entries {
+		content, err := os.ReadFile(filepath.Join(to, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(to, entry.Name())); err != nil {
+			t.Fatal(err)
+		}
+		renamed := filepath.Join(to, strings.TrimPrefix(entry.Name(), "shipment_"))
+		if err := os.WriteFile(renamed, []byte(replacer.Replace(string(content))), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	content, err := os.ReadFile(modulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modulesFile, []byte(replacer.Replace(string(content))), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

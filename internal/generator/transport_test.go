@@ -140,6 +140,34 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 				filepath.Join("internal", "modules", "user", "user_module.go") + ` and set it in Register with "m.logger = deps.Logger"`,
 		},
 		{
+			name:      "no Service interface",
+			transport: ModuleTransportHTTP,
+			setup: func(t *testing.T) {
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), moduleWithContract(""))
+			},
+			want: `module "user" declares no Service interface, which the new file calls`,
+		},
+		{
+			name:      "no GetByID",
+			transport: ModuleTransportHTTP,
+			setup: func(t *testing.T) {
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), moduleWithContract(
+					"type Service interface {\n\tCreate(ctx context.Context, entity *User) error\n}\n"))
+			},
+			want: `module "user" has no GetByID method in its Service interface in ` +
+				filepath.Join("internal", "modules", "user", "user_module.go") + ", which the new file calls",
+		},
+		{
+			name:      "no ErrNotFound",
+			transport: ModuleTransportGRPC,
+			setup: func(t *testing.T) {
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), moduleWithContract(
+					"type Service interface {\n\tCreate(ctx context.Context, entity *User) error\n"+
+						"\tGetByID(ctx context.Context, id string) (*User, error)\n}\n"))
+			},
+			want: `module "user" declares no ErrNotFound, which the new file checks for: add var ErrNotFound = errors.New("user not found")`,
+		},
+		{
 			name:      "a name the new file declares",
 			transport: ModuleTransportHTTP,
 			setup: func(t *testing.T) {
@@ -186,6 +214,29 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			}
 		})
 	}
+}
+
+// moduleWithContract returns a module file with the Module struct a
+// transport file needs, and the given Service declaration.
+func moduleWithContract(service string) string {
+	return `package user
+
+import (
+	"context"
+
+	"github.com/charlesonunze/fw"
+)
+
+type User struct{ ID string }
+
+type Module struct {
+	service Service
+	logger  fw.Logger
+}
+
+` + service + `
+var _ context.Context
+`
 }
 
 func generateModule(transport string) func(t *testing.T) {

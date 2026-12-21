@@ -82,7 +82,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 
 	// Add the module to the modules file in memory, so a file that fw can't
 	// update is known before anything is written.
-	importPath := modPath + "/internal/modules/" + n.Package
+	importPath := modPath + "/internal/modules/" + n.Dir
 	existing, err := readModulesFile()
 	if err != nil {
 		return err
@@ -304,7 +304,7 @@ import (
 	"errors"
 	"testing"
 
-	"{{ .ModulePath }}/internal/modules/{{ .Package }}"
+	"{{ .ModulePath }}/internal/modules/{{ .Dir }}"
 )
 
 func TestServiceCreatesAndGets{{ .Pascal }}(t *testing.T) {
@@ -553,7 +553,7 @@ import (
 
 	"github.com/charlesonunze/fw"
 	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
-	{{ .Package }}pb "{{ .ModulePath }}/internal/modules/{{ .Package }}/pb"
+	{{ .Package }}pb "{{ .ModulePath }}/internal/modules/{{ .Dir }}/pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

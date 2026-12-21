@@ -195,6 +195,26 @@ import (
 	}
 }
 
+func TestDetectDepsAcceptsAnyDirectoryGoImports(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	writeFixture(t, filepath.Join("internal", "modules", "order", "order_service.go"), `package order
+
+import (
+	"example.com/app/internal/modules/order_item"
+	"example.com/app/internal/modules/user-profile/store"
+)
+`)
+
+	got, err := detectDeps("order", "example.com/app")
+	if err != nil {
+		t.Fatalf("detectDeps() error = %v", err)
+	}
+	if want := []string{"order_item", "user-profile"}; !slices.Equal(got, want) {
+		t.Errorf("detectDeps() = %v, want %v", got, want)
+	}
+}
+
 func TestDetectDepsRejectsUnsafeModuleName(t *testing.T) {
 	t.Chdir(t.TempDir())
 
@@ -204,8 +224,8 @@ import _ "example.com/app/internal/modules/../outside"
 `)
 
 	_, err := detectDeps("order", "example.com/app")
-	if err == nil || !strings.Contains(err.Error(), "invalid module dependency") {
-		t.Fatalf("detectDeps() error = %v, want invalid dependency error", err)
+	if err == nil || !strings.Contains(err.Error(), `invalid import "example.com/app/internal/modules/../outside"`) {
+		t.Fatalf("detectDeps() error = %v, want invalid import error", err)
 	}
 }
 
@@ -406,7 +426,8 @@ func TestDecoupledFlatModuleCompiles(t *testing.T) {
 	}
 
 	// The module's package has lost its word boundaries; decouple reads them
-	// back from const Name, and an empty output means microservices/<name>.
+	// back from the type its Service creates, and an empty output means
+	// microservices/<name>.
 	if err := DecoupleModule(
 		"orderitem",
 		"example.com/app",

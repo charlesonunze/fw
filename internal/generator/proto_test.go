@@ -182,7 +182,7 @@ message User {
 
 func TestProtoTemplateUsesModulePath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "user.proto")
-	data := protoData{names: names{Package: "user", Pascal: "User", Kebab: "user"}, ModulePath: "example.com/app"}
+	data := protoData{names: names{Package: "user", Dir: "user", Pascal: "User", Kebab: "user"}, ModulePath: "example.com/app"}
 	if err := writeTemplate(path, protoFileTmpl, data); err != nil {
 		t.Fatalf("writeTemplate() error = %v", err)
 	}

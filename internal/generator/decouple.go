@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
 )
 
 type decoupleData struct {
@@ -67,17 +69,11 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 1. Verify source module exists and supports the selected transport.
-	n, err := moduleNames(name)
+	n, err := existingModule(name)
 	if err != nil {
 		return err
 	}
-	if _, err := findModuleFile(n.Package); err != nil {
-		return fmt.Errorf(
-			"module %q not found: expected %s_module.go\nRun 'fw generate module %s' first",
-			name, n.Package, name,
-		)
-	}
-	supported, err := moduleSupportsTransport(n.Package, transport, router)
+	supported, err := moduleSupportsTransport(n.Dir, transport, router)
 	if err != nil {
 		return fmt.Errorf("inspect module transport: %w", err)
 	}
@@ -107,7 +103,7 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// 3. Detect cross-module dependencies
-	deps, err := detectDeps(n.Package, modPath)
+	deps, err := detectDeps(n.Dir, modPath)
 	if err != nil {
 		return fmt.Errorf("failed to detect dependencies: %w", err)
 	}
@@ -131,32 +127,30 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	defer cleanupGeneratedDir(output, &err)
 
 	// 4. Restructure module files into a flat internal/ layout with rewritten imports
-	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", n.Package, output)
-	if err = restructureModule(n.Package, modPath, data.ModuleName, output); err != nil {
+	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", n.Dir, output)
+	if err = restructureModule(n.Dir, modPath, data.ModuleName, output); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
 	}
 
-	// 5. Generate client scaffolds for each dependency
+	// 5. Generate client scaffolds for each dependency, named after the
+	// dependency's package and the type its Service creates.
+	var clients []string
 	for _, dep := range deps {
-		var methods []string
-		servicePath, err := findServiceFile(dep)
+		depNames, err := readModule(dep)
 		if err != nil {
-			fmt.Printf("  warn   could not find service for %s: %v\n", dep, err)
-		} else if methods, err = extractMethods(servicePath); err != nil {
+			fmt.Printf("  warn   no client for %s: %v\n", dep, err)
+			continue
+		}
+		methods, err := serviceMethods(dep)
+		if err != nil {
 			fmt.Printf("  warn   could not extract methods for %s: %v\n", dep, err)
 		}
-
-		depNames, err := moduleNames(dep)
-		if err != nil {
-			// A dependency without a usable const Name still gets a client,
-			// named after its package.
-			depNames, _ = parseName(dep)
-		}
 		cd := clientData{
-			DepName:   dep,
+			DepName:   depNames.Package,
 			DepPascal: depNames.Pascal,
 			Methods:   methods,
 		}
+		clients = append(clients, dep)
 
 		clientPath := filepath.Join(output, "internal", "clients", dep, "client.go")
 		fmt.Printf("  create internal/clients/%s/client.go\n", dep)
@@ -223,11 +217,11 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		fmt.Println()
 	}
 	fmt.Printf("Next steps:\n\n")
-	for i, dep := range deps {
+	for i, dep := range clients {
 		fmt.Printf("  %d. Implement client stubs in %s/internal/clients/%s/client.go\n", i+1, output, dep)
 	}
-	base := len(deps) + 1
-	if len(deps) > 0 {
+	base := len(clients) + 1
+	if len(clients) > 0 {
 		fmt.Printf("  %d. Update the copied service to use the generated interface\n", base)
 		fmt.Printf("     instead of the original service registry type\n")
 		base++
@@ -285,48 +279,37 @@ func findSourceImports(dir, modPath string) ([]sourceImport, error) {
 	return imports, err
 }
 
-func findModuleFile(name string) (string, error) {
-	base := filepath.Join("internal", "modules", name)
-	if err := validateLocalDirectoryPath(base); err != nil {
-		return "", err
-	}
-	if info, err := os.Lstat(base); err != nil {
-		return "", err
-	} else if !info.IsDir() {
-		return "", fmt.Errorf("module path %s is not a directory", base)
-	}
-	candidates := []string{
-		filepath.Join(base, name+"_module.go"),
-		filepath.Join(base, "module.go"),
-	}
-	for _, path := range candidates {
-		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-			return path, nil
+// serviceMethods returns the business methods of a module's service, from
+// every Go file of the module and of a service subdirectory, if it has one.
+func serviceMethods(dir string) ([]string, error) {
+	base := filepath.Join("internal", "modules", dir)
+	var methods []string
+	seen := map[string]bool{}
+	for _, path := range []string{base, filepath.Join(base, "service")} {
+		entries, err := os.ReadDir(path)
+		if errors.Is(err, os.ErrNotExist) && path != base {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" || strings.HasSuffix(entry.Name(), "_test.go") {
+				continue
+			}
+			found, err := extractMethods(filepath.Join(path, entry.Name()))
+			if err != nil {
+				return nil, err
+			}
+			for _, method := range found {
+				if !seen[method] {
+					seen[method] = true
+					methods = append(methods, method)
+				}
+			}
 		}
 	}
-	return "", os.ErrNotExist
-}
-
-func findServiceFile(name string) (string, error) {
-	base := filepath.Join("internal", "modules", name)
-	if err := validateLocalDirectoryPath(base); err != nil {
-		return "", err
-	}
-	if info, err := os.Lstat(base); err != nil {
-		return "", err
-	} else if !info.IsDir() {
-		return "", fmt.Errorf("module path %s is not a directory", base)
-	}
-	candidates := []string{
-		filepath.Join(base, name+"_service.go"),
-		filepath.Join(base, "service", name+"_service.go"),
-	}
-	for _, path := range candidates {
-		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-			return path, nil
-		}
-	}
-	return "", os.ErrNotExist
+	return methods, nil
 }
 
 func moduleSupportsTransport(name, transport, router string) (bool, error) {
@@ -515,11 +498,11 @@ func detectDeps(name, modPath string) ([]string, error) {
 			if err != nil || !strings.HasPrefix(importPath, importPrefix) {
 				continue
 			}
+			if err := module.CheckImportPath(importPath); err != nil {
+				return fmt.Errorf("invalid import %q in %s: %w", importPath, path, err)
+			}
 			remainder := strings.TrimPrefix(importPath, importPrefix)
 			dep, _, _ := strings.Cut(remainder, "/")
-			if !isPackageName(dep) {
-				return fmt.Errorf("invalid module dependency in import %q: its directory isn't a package name", importPath)
-			}
 			if dep != name && !seen[dep] {
 				seen[dep] = true
 				deps = append(deps, dep)
