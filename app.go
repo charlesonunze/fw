@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,7 @@ type App struct {
 	optionalReadiness   map[string]struct{}
 	transports          []Transport
 	health              *healthEvaluator
-	logger              Logger
+	logger              *slog.Logger
 	services            *ServiceRegistry
 	moduleScopes        map[ModuleName]*ServiceRegistry
 	shutdownTimeout     time.Duration
@@ -44,10 +45,10 @@ type App struct {
 	ready         atomic.Bool
 }
 
-// Config configures an App. Logger defaults to a JSON slog logger, and an empty
-// Transports slice creates a worker-only application.
+// Config configures an App. Logger defaults to JSON on stdout at info level,
+// and an empty Transports slice creates a worker-only application.
 type Config struct {
-	Logger     Logger
+	Logger     *slog.Logger
 	Transports []Transport
 	// ShutdownTimeout bounds cooperative shutdown. Zero defaults to 30 seconds.
 	ShutdownTimeout time.Duration

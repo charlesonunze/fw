@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -53,13 +54,8 @@ func (m *lifecycleModule) Close() error {
 	return nil
 }
 
-type discardLogger struct{}
-
-func (discardLogger) Info(string, ...any)  {}
-func (discardLogger) Error(string, ...any) {}
-func (discardLogger) Debug(string, ...any) {}
-func (discardLogger) Warn(string, ...any)  {}
-func (l discardLogger) With(...any) Logger { return l }
+// discardLogger returns a logger that drops everything.
+func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func TestStartClosesResourcesAfterModuleInitFailure(t *testing.T) {
 	var events []string
@@ -71,7 +67,7 @@ func TestStartClosesResourcesAfterModuleInitFailure(t *testing.T) {
 	pending := &lifecycleModule{name: "user", imports: []ModuleName{"auth"}, events: &events}
 
 	logger := &healthTestLogger{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
 		t.Fatalf("RegisterService(postgres) error = %v", err)
 	}
@@ -111,7 +107,7 @@ func TestStartClosesResourcesAfterModuleRegistrationFailure(t *testing.T) {
 	}
 	skipped := &lifecycleModule{name: "user", imports: []ModuleName{"auth"}, events: &events}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
@@ -138,7 +134,7 @@ func TestStartClosesPreRegisteredServicesAfterSetupFailure(t *testing.T) {
 	var events []string
 	var transport *lifecycleTransport
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{transport},
 	})
 	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
@@ -161,7 +157,7 @@ func TestStartClosesResourcesAfterTransportPreparationFailure(t *testing.T) {
 	module := &lifecycleModule{name: "user", events: &events}
 	prepareErr := errors.New("address already in use")
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{&lifecycleTransport{prepareErr: prepareErr}},
 	})
 	if err := app.RegisterService(service); err != nil {
@@ -190,7 +186,7 @@ func TestStartStopsOnlySuccessfullyPreparedTransports(t *testing.T) {
 	first := &recordingTransport{name: "http", events: &events}
 	second := &recordingTransport{name: "grpc", events: &events, prepareErr: prepareErr}
 	app := New(Config{
-		Logger:     discardLogger{},
+		Logger:     discardLogger(),
 		Transports: []Transport{first, second},
 	})
 
@@ -267,7 +263,7 @@ func startRunningApp(t *testing.T, app *App) (stop func() error) {
 
 func TestRegisterServiceAfterStartFails(t *testing.T) {
 	events := &eventRecorder{}
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(&hookModule{name: "todo", events: events})
 	stop := startRunningApp(t, app)
 
@@ -290,7 +286,7 @@ func TestRegisterServiceAfterStartFails(t *testing.T) {
 }
 
 func TestRegisterModulesAfterStartPanics(t *testing.T) {
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	stop := startRunningApp(t, app)
 	defer func() {
 		if err := stop(); err != nil {
@@ -313,7 +309,7 @@ func TestRegisterModulesAfterStartPanics(t *testing.T) {
 
 // Late registration used to race with readiness evaluation (audit probe C).
 func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(&hookModule{name: "todo", events: &eventRecorder{}})
 	stop := startRunningApp(t, app)
 
@@ -342,7 +338,7 @@ func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
 }
 
 func TestRegistrationBeforeStartIsSafeForConcurrentUse(t *testing.T) {
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {

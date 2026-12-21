@@ -8,7 +8,7 @@ import (
 )
 
 func TestNewAppliesConfigAndCopiesTransports(t *testing.T) {
-	logger := discardLogger{}
+	logger := discardLogger()
 	first := &lifecycleTransport{}
 	second := &lifecycleTransport{}
 	transports := []Transport{first}
@@ -54,7 +54,7 @@ func TestNewAppliesDefaults(t *testing.T) {
 
 func TestStartRejectsNegativeFinalizationTimeout(t *testing.T) {
 	app := New(Config{
-		Logger:              discardLogger{},
+		Logger:              discardLogger(),
 		FinalizationTimeout: -time.Second,
 	})
 
@@ -66,7 +66,7 @@ func TestStartRejectsNegativeFinalizationTimeout(t *testing.T) {
 
 func TestStartRejectsNegativeShutdownTimeout(t *testing.T) {
 	app := New(Config{
-		Logger:          discardLogger{},
+		Logger:          discardLogger(),
 		ShutdownTimeout: -time.Second,
 	})
 

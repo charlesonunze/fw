@@ -104,7 +104,7 @@ func TestModuleRegistrationOrderDoesNotAffectDependencyResolution(t *testing.T) 
 		initFn: func(*Deps) error { return nil },
 	}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(todo, auth, user)
 	if err := app.setup(); err != nil {
 		t.Fatalf("setup() error = %v", err)
@@ -171,7 +171,7 @@ func TestModuleCannotResolveTransitivelyImportedService(t *testing.T) {
 		initFn: func(*Deps) error { return nil },
 	}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(todo, auth, user)
 	if err := app.setup(); err != nil {
 		t.Fatalf("setup() error = %v", err)
@@ -211,7 +211,7 @@ func TestModuleScopeIncludesApplicationAndOwnedServices(t *testing.T) {
 		},
 	}
 
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	if err := app.RegisterService(database); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}

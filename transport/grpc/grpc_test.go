@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -22,15 +23,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type testLogger struct{}
-
-func (testLogger) Info(string, ...any)  {}
-func (testLogger) Error(string, ...any) {}
-func (testLogger) Debug(string, ...any) {}
-func (testLogger) Warn(string, ...any)  {}
-func (l testLogger) With(...any) fw.Logger {
-	return l
-}
+// testLogger returns a logger that drops everything.
+func testLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 type testModule struct {
 	registrations int
@@ -47,7 +41,7 @@ func (m *testModule) RegisterGRPC(*grpc.Server)          { m.registrations++ }
 func testDeps(modules ...fw.Module) fw.TransportDeps {
 	return fw.TransportDeps{
 		Modules: modules,
-		Logger:  testLogger{},
+		Logger:  testLogger(),
 		Health: func(context.Context) fw.HealthReport {
 			return fw.HealthReport{Healthy: true, Modules: map[string]bool{}}
 		},
@@ -348,25 +342,32 @@ type logEntry struct {
 	args map[string]any
 }
 
+// recordingLogger is a slog.Handler that records errors. Attributes added
+// through With are dropped: the tests look only at each call's own.
 type recordingLogger struct {
-	testLogger
 	mu      sync.Mutex
 	entries []logEntry
 }
 
-func (l *recordingLogger) Error(msg string, args ...any) {
-	attrs := make(map[string]any, len(args)/2)
-	for i := 0; i+1 < len(args); i += 2 {
-		if key, ok := args[i].(string); ok {
-			attrs[key] = args[i+1]
-		}
-	}
-	l.mu.Lock()
-	l.entries = append(l.entries, logEntry{msg: msg, args: attrs})
-	l.mu.Unlock()
+func (*recordingLogger) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelError
 }
 
-func (l *recordingLogger) With(...any) fw.Logger { return l }
+func (l *recordingLogger) Handle(_ context.Context, record slog.Record) error {
+	attrs := make(map[string]any, record.NumAttrs())
+	record.Attrs(func(attr slog.Attr) bool {
+		attrs[attr.Key] = attr.Value.Any()
+		return true
+	})
+	l.mu.Lock()
+	l.entries = append(l.entries, logEntry{msg: record.Message, args: attrs})
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *recordingLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *recordingLogger) WithGroup(string) slog.Handler { return l }
 
 func (l *recordingLogger) snapshot() []logEntry {
 	l.mu.Lock()
@@ -429,7 +430,7 @@ func serveTransport(t *testing.T, transport *Transport, deps fw.TransportDeps) *
 func TestRecoversPanicsInRPCHandlers(t *testing.T) {
 	logger := &recordingLogger{}
 	deps := testDeps(&panickingModule{})
-	deps.Logger = logger
+	deps.Logger = slog.New(logger)
 	conn := serveTransport(t, New(Config{Addr: "127.0.0.1:0"}), deps)
 	client := grpc_health_v1.NewHealthClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -473,7 +474,7 @@ func TestServerOptionsApplyAfterDefaults(t *testing.T) {
 	}
 	logger := &recordingLogger{}
 	deps := testDeps(&panickingModule{})
-	deps.Logger = logger
+	deps.Logger = slog.New(logger)
 	transport := New(Config{Addr: "127.0.0.1:0", ServerOptions: []grpc.ServerOption{
 		// A plain UnaryInterceptor must not clash with the chained defaults.
 		grpc.UnaryInterceptor(countCalls),

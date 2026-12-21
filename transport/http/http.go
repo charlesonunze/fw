@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -61,7 +62,7 @@ type Transport struct {
 	adapter Adapter
 
 	mu       sync.Mutex
-	logger   fw.Logger
+	logger   *slog.Logger
 	listener net.Listener
 	address  addressSnapshot
 	server   *http.Server

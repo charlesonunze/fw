@@ -2,6 +2,7 @@ package fw
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"time"
 )
@@ -18,7 +19,7 @@ const defaultShutdownTimeout = 30 * time.Second
 // checks, and gets an unhealthy report.
 type TransportDeps struct {
 	Modules []Module
-	Logger  Logger
+	Logger  *slog.Logger
 	Health  func(context.Context) HealthReport
 }
 

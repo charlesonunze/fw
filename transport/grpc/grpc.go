@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -44,7 +45,7 @@ type Transport struct {
 	config Config
 
 	mu       sync.Mutex
-	logger   fw.Logger
+	logger   *slog.Logger
 	listener net.Listener
 	address  addressSnapshot
 	server   *grpc.Server

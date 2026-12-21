@@ -284,7 +284,7 @@ func TestServiceRegistryConcurrentRegistrationAndLookup(t *testing.T) {
 
 func TestAppRegisterServiceReturnsErrorsImmediately(t *testing.T) {
 	closed := 0
-	app := New(Config{Logger: discardLogger{}})
+	app := New(Config{Logger: discardLogger()})
 	first := &registryService{name: "postgres", closed: &closed}
 	if err := app.RegisterService(first, As[registryPublisher]()); err != nil {
 		t.Fatalf("first RegisterService() error = %v", err)
@@ -322,7 +322,7 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 	})
 
 	t.Run("rejects duplicate configuration", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		err := app.RegisterService(
 			&registryService{name: "cache"},
 			OptionalReadiness(),
@@ -337,7 +337,7 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 	})
 
 	t.Run("records application service metadata", func(t *testing.T) {
-		app := New(Config{Logger: discardLogger{}})
+		app := New(Config{Logger: discardLogger()})
 		service := &registryService{name: "cache"}
 		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 			t.Fatalf("RegisterService() error = %v", err)

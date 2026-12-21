@@ -1,5 +1,7 @@
 package fw
 
+import "log/slog"
+
 // Deps holds the dependencies injected into a module lifecycle phase.
 //
 // Infrastructure (DB, broker, cache, config) is not hardcoded here — register
@@ -9,7 +11,7 @@ package fw
 // directly imports.
 type Deps struct {
 	// Logger is the structured logger configured on the application.
-	Logger Logger
+	Logger *slog.Logger
 
 	// Services is the registry view scoped to the current module.
 	Services *ServiceRegistry

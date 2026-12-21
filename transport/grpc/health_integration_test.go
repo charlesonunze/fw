@@ -46,7 +46,7 @@ func TestReadinessIsolationAcrossTransports(t *testing.T) {
 	})
 	grpcTransport := New(Config{Addr: "127.0.0.1:0"})
 	app := fw.New(fw.Config{
-		Logger:     testLogger{},
+		Logger:     testLogger(),
 		Transports: []fw.Transport{httpTransport, grpcTransport},
 	})
 	var slowCache, failedPostgres atomic.Bool

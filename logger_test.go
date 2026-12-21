@@ -1,9 +1,12 @@
 package fw
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +43,19 @@ func TestDefaultLoggerWritesInfoJSONToStdout(t *testing.T) {
 	}
 	if entry.Level != "INFO" || entry.Msg != "started" || entry.Module != "user" {
 		t.Fatalf("unexpected log entry: %s", content)
+	}
+}
+
+// Modules generated before v0.6.0 keep a Logger, the deprecated alias, set
+// from Deps.Logger. They still compile and log.
+func TestLoggerAliasKeepsOldModulesWorking(t *testing.T) {
+	var output bytes.Buffer
+	deps := &Deps{Logger: slog.New(slog.NewTextHandler(&output, nil))}
+
+	var logger Logger = deps.Logger
+	logger.With("module", "user").Info("started")
+
+	if !strings.Contains(output.String(), "msg=started module=user") {
+		t.Fatalf("logged %q, want the entry with its module", output.String())
 	}
 }

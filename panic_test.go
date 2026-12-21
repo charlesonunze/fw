@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -146,7 +147,7 @@ func runHookScenario(t *testing.T, hook string, panics bool) hookScenario {
 	failure := &hookFailure{hook: hook, panic: panics, trigger: make(chan struct{})}
 	logger := &healthTestLogger{}
 	app := New(Config{
-		Logger:     logger,
+		Logger:     slog.New(logger),
 		Transports: []Transport{&hookTransport{events: events, failure: failure}},
 	})
 	app.RegisterModules(

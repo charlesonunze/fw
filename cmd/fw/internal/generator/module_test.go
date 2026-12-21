@@ -73,7 +73,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		`const Name fw.ModuleName = "user"`,
 		"func (m *Module) Imports() []fw.ModuleName",
 		"service Service",
-		"logger  fw.Logger",
+		"logger  *slog.Logger",
 		"func (m *Module) Register(deps *fw.Deps) error",
 		"m.logger = deps.Logger",
 		"fw.As[Service]()",
@@ -118,7 +118,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 		`r.Route("/user", func(r chi.Router) {`,
 		`r.Post("/", h.Create)`,
 		`r.Get("/{id}", h.GetByID)`,
-		"func NewHTTPHandler(service Service, logger fw.Logger) *HTTPHandler",
+		"func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated HTTP handler missing %q:\n%s", declaration, handler)
@@ -260,7 +260,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	}
 	for _, declaration := range []string{
 		"type GRPCHandler struct",
-		"func NewGRPCHandler(service Service, logger fw.Logger) *GRPCHandler",
+		"func NewGRPCHandler(service Service, logger *slog.Logger) *GRPCHandler",
 		"func (m *Module) RegisterGRPC(server *grpc.Server)",
 		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
 		"func (h *GRPCHandler) CreateUser(",

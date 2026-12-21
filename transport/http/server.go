@@ -2,6 +2,7 @@ package fwhttp
 
 import (
 	"log"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"strings"
@@ -18,7 +19,7 @@ import (
 // aborted instead, because its handler may have hijacked the connection.
 // A panic with http.ErrAbortHandler, which aborts a response on purpose,
 // passes through without being logged.
-func recoverPanics(transport string, logger fw.Logger, next http.Handler) http.Handler {
+func recoverPanics(transport string, logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			recovered := recover()
@@ -78,13 +79,13 @@ func limitBody(limit int64, next http.Handler) http.Handler {
 
 // newErrorLog routes net/http's own error messages, such as failed accepts
 // and superfluous WriteHeader calls, to the application logger.
-func newErrorLog(transport string, logger fw.Logger) *log.Logger {
+func newErrorLog(transport string, logger *slog.Logger) *log.Logger {
 	return log.New(errorLogWriter{transport: transport, logger: logger}, "", 0)
 }
 
 type errorLogWriter struct {
 	transport string
-	logger    fw.Logger
+	logger    *slog.Logger
 }
 
 func (w errorLogWriter) Write(message []byte) (int, error) {

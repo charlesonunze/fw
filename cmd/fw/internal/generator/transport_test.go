@@ -148,7 +148,7 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			setup: func(t *testing.T) {
 				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), oldModule)
 			},
-			want: `module "user" has no logger field, which the new file uses: add "logger fw.Logger" to the Module struct in ` +
+			want: `module "user" has no logger field, which the new file uses: add "logger *slog.Logger" to the Module struct in ` +
 				filepath.Join("internal", "modules", "user", "user_module.go") + ` and set it in Register with "m.logger = deps.Logger"`,
 		},
 		{

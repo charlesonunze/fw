@@ -3,6 +3,7 @@ package fw
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"sync"
 	"time"
@@ -210,7 +211,7 @@ func waitForOptionalHealth(ctx context.Context, run *healthRun) {
 
 // acquire returns the evaluation that answers a caller: a recently completed
 // one, the one in flight, or a new one.
-func (e *healthEvaluator) acquire(checks []healthCheck, logger Logger) *healthRun {
+func (e *healthEvaluator) acquire(checks []healthCheck, logger *slog.Logger) *healthRun {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.last != nil && (e.closed || time.Since(e.last.completedAt) < e.cacheTTL) {
@@ -234,7 +235,7 @@ func (e *healthEvaluator) acquire(checks []healthCheck, logger Logger) *healthRu
 
 // start launches the checks of run and the goroutine that collects their
 // results. The caller must hold e.mu.
-func (e *healthEvaluator) start(run *healthRun, checks []healthCheck, logger Logger) {
+func (e *healthEvaluator) start(run *healthRun, checks []healthCheck, logger *slog.Logger) {
 	results := make(chan healthResult, len(checks))
 	pending := make(map[healthComponent]bool, len(checks)) // value reports an optional check
 	for _, check := range checks {
@@ -278,7 +279,7 @@ func (e *healthEvaluator) collect(
 	checks []healthCheck,
 	pending map[healthComponent]bool,
 	results <-chan healthResult,
-	logger Logger,
+	logger *slog.Logger,
 ) {
 	defer e.workers.Done()
 	var requiredPending, optionalPending int
@@ -350,7 +351,7 @@ func (e *healthEvaluator) collect(
 
 // recordResults logs health transitions for the required or optional checks
 // of run. Results of an evaluation cancelled by shutdown are not recorded.
-func (e *healthEvaluator) recordResults(logger Logger, run *healthRun, checks []healthCheck, optional bool) {
+func (e *healthEvaluator) recordResults(logger *slog.Logger, run *healthRun, checks []healthCheck, optional bool) {
 	if e.ctx.Err() != nil {
 		return
 	}
@@ -390,7 +391,7 @@ func checkHealth(ctx context.Context, check func(context.Context) error) error {
 	return ctx.Err()
 }
 
-func (e *healthEvaluator) record(logger Logger, kind, name string, healthErr error) {
+func (e *healthEvaluator) record(logger *slog.Logger, kind, name string, healthErr error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 

@@ -211,7 +211,7 @@ func checkTransportNeeds(n names, files []renderedFile) error {
 	}
 	for _, field := range []struct{ name, declaration, assignment string }{
 		{"service", "service Service", "m.service = NewService(...)"},
-		{"logger", "logger fw.Logger", "m.logger = deps.Logger"},
+		{"logger", "logger *slog.Logger", "m.logger = deps.Logger"},
 	} {
 		if !fields[field.name] {
 			return fmt.Errorf(

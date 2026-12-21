@@ -3,6 +3,7 @@ package chi
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,18 +195,10 @@ func TestServeHTTPPreservesPatternWhenNoChiRouteMatches(t *testing.T) {
 	}
 }
 
-type nopLogger struct{}
-
-func (nopLogger) Info(string, ...any)     {}
-func (nopLogger) Error(string, ...any)    {}
-func (nopLogger) Debug(string, ...any)    {}
-func (nopLogger) Warn(string, ...any)     {}
-func (l nopLogger) With(...any) fw.Logger { return l }
-
 func transportDeps(modules ...fw.Module) fw.TransportDeps {
 	return fw.TransportDeps{
 		Modules: modules,
-		Logger:  nopLogger{},
+		Logger:  slog.New(slog.DiscardHandler),
 		Health: func(context.Context) fw.HealthReport {
 			return fw.HealthReport{Healthy: true}
 		},

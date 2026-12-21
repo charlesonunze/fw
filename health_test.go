@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"slices"
 	"strings"
@@ -58,28 +59,29 @@ type healthLogEntry struct {
 	args  []any
 }
 
+// healthTestLogger is a slog.Handler that records every entry, with its
+// attributes as the key-value pairs the caller passed. Attributes added
+// through With are dropped: the tests look only at each call's own.
 type healthTestLogger struct {
 	mu      sync.Mutex
 	entries []healthLogEntry
 }
 
-func (l *healthTestLogger) Info(msg string, args ...any) {
-	l.append("info", msg, args)
+func (*healthTestLogger) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *healthTestLogger) Handle(_ context.Context, record slog.Record) error {
+	args := make([]any, 0, 2*record.NumAttrs())
+	record.Attrs(func(attr slog.Attr) bool {
+		args = append(args, attr.Key, attr.Value.Any())
+		return true
+	})
+	l.append(strings.ToLower(record.Level.String()), record.Message, args)
+	return nil
 }
 
-func (l *healthTestLogger) Error(msg string, args ...any) {
-	l.append("error", msg, args)
-}
+func (l *healthTestLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
 
-func (l *healthTestLogger) Debug(msg string, args ...any) {
-	l.append("debug", msg, args)
-}
-
-func (l *healthTestLogger) Warn(msg string, args ...any) {
-	l.append("warn", msg, args)
-}
-
-func (l *healthTestLogger) With(...any) Logger { return l }
+func (l *healthTestLogger) WithGroup(string) slog.Handler { return l }
 
 func (l *healthTestLogger) append(level, msg string, args []any) {
 	l.mu.Lock()
@@ -101,7 +103,7 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 	logger := &healthTestLogger{}
 	module := &healthTestModule{}
 	service := &healthTestService{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	app.health.cacheTTL = 0
 	if err := app.RegisterService(service); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
@@ -158,7 +160,7 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 func TestHealthTransitionTrackingIsConcurrent(t *testing.T) {
 	logger := &healthTestLogger{}
 	module := &healthTestModule{healthErr: errors.New("database unavailable")}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	app.RegisterModules(module)
 
 	const checks = 100
@@ -191,7 +193,7 @@ func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
 		name:      "cache",
 		healthErr: errors.New("redis unavailable: password=secret"),
 	}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	app.health.cacheTTL = 0
 	if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
@@ -216,7 +218,7 @@ func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
 func TestHealthChecksRunConcurrently(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var checked atomic.Int64
-		app := New(Config{Logger: &healthTestLogger{}})
+		app := New(Config{Logger: slog.New(&healthTestLogger{})})
 		app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
 			checked.Add(1)
 			time.Sleep(300 * time.Millisecond)
@@ -251,7 +253,7 @@ func TestOptionalChecksRunAlongsideRequiredChecks(t *testing.T) {
 		t.Run(fmt.Sprintf("requiredHealthy=%t", requiredHealthy), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var checked atomic.Int64
-				app := New(Config{Logger: &healthTestLogger{}})
+				app := New(Config{Logger: slog.New(&healthTestLogger{})})
 				app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
 					checked.Add(1)
 					return ctx.Err()
@@ -311,7 +313,7 @@ func TestHealthOptionalBudgetLeavesTimeForResponse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				app := New(Config{Logger: &healthTestLogger{}})
+				app := New(Config{Logger: slog.New(&healthTestLogger{})})
 				app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
 					time.Sleep(tt.requiredDelay)
 					return ctx.Err()
@@ -349,7 +351,7 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 	t.Run("before evaluation", func(t *testing.T) {
 		var checked atomic.Int64
 		logger := &healthTestLogger{}
-		app := New(Config{Logger: logger})
+		app := New(Config{Logger: slog.New(logger)})
 		app.RegisterModules(&healthTestModule{check: func(context.Context) error {
 			checked.Add(1)
 			return nil
@@ -370,7 +372,7 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 	t.Run("during evaluation", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			logger := &healthTestLogger{}
-			app := New(Config{Logger: logger})
+			app := New(Config{Logger: slog.New(logger)})
 			release := make(chan struct{})
 			app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
 				select {
@@ -404,7 +406,7 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 
 func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		app := New(Config{Logger: &healthTestLogger{}})
+		app := New(Config{Logger: slog.New(&healthTestLogger{})})
 		app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -441,7 +443,7 @@ func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 func TestHealthOptionalTimeoutLogsOnlyTransitions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logger := &healthTestLogger{}
-		app := New(Config{Logger: logger})
+		app := New(Config{Logger: slog.New(logger)})
 		app.health.cacheTTL = 0
 		service := &healthTestService{name: "cache", check: func(ctx context.Context) error {
 			<-ctx.Done()
@@ -500,7 +502,7 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int64
 		release := make(chan struct{})
-		app := New(Config{Logger: &healthTestLogger{}})
+		app := New(Config{Logger: slog.New(&healthTestLogger{})})
 		service := &healthTestService{check: func(ctx context.Context) error {
 			calls.Add(1)
 			select {
@@ -540,7 +542,7 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 func TestHealthResultIsReusedBriefly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int64
-		app := New(Config{Logger: &healthTestLogger{}})
+		app := New(Config{Logger: slog.New(&healthTestLogger{})})
 		service := &healthTestService{check: func(context.Context) error {
 			calls.Add(1)
 			return nil
@@ -564,7 +566,7 @@ func TestHealthResultIsReusedBriefly(t *testing.T) {
 }
 
 func TestReadinessDropsAtShutdownDespiteCache(t *testing.T) {
-	app := New(Config{Logger: &healthTestLogger{}})
+	app := New(Config{Logger: slog.New(&healthTestLogger{})})
 	app.RegisterModules(&healthTestModule{})
 	if report := app.evaluateHealth(t.Context()); !report.Healthy {
 		t.Fatalf("health report = %+v, want healthy", report)
@@ -585,7 +587,7 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 		// can exit and the failure is reported.
 		defer close(release)
 		logger := &healthTestLogger{}
-		app := New(Config{Logger: logger})
+		app := New(Config{Logger: slog.New(logger)})
 		app.health.cacheTTL = 0
 		service := &healthTestService{check: func(context.Context) error {
 			calls.Add(1)
@@ -619,7 +621,7 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 
 func TestHealthCheckPanicReportsUnhealthy(t *testing.T) {
 	logger := &healthTestLogger{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	app.RegisterModules(&healthTestModule{check: func(context.Context) error {
 		panic("boom")
 	}})
@@ -661,7 +663,7 @@ func TestShutdownCancelsHealthChecksBeforeClosingModules(t *testing.T) {
 	events := &eventRecorder{}
 	module := &healthShutdownModule{events: events, started: make(chan struct{})}
 	logger := &healthTestLogger{}
-	app := New(Config{Logger: logger})
+	app := New(Config{Logger: slog.New(logger)})
 	app.RegisterModules(module)
 	stop := startRunningApp(t, app)
 
