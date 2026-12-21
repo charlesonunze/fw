@@ -69,7 +69,7 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		return fmt.Errorf("can't add %s to module %q: %w", transportLabel(config.Transport), n.Kebab, err)
 	}
 	var proto renderedFile
-	protoFile, pbOut := protoPaths(n)
+	protoFile, _ := protoPaths(n)
 	if config.Transport == ModuleTransportGRPC {
 		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
 			return err
@@ -90,7 +90,7 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		}
 	}()
 	if config.Transport == ModuleTransportGRPC {
-		if err = writeProto(w, proto, pbOut); err != nil {
+		if err = writeProto(w, proto, modPath); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", n.Kebab, n.Package, n.Pascal)

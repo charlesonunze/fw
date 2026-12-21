@@ -73,7 +73,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 	var proto renderedFile
-	protoFile, pbOut := protoPaths(n)
+	protoFile, _ := protoPaths(n)
 	if transport == ModuleTransportGRPC {
 		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
 			return err
@@ -109,7 +109,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 	if transport == ModuleTransportGRPC {
-		if err = writeProto(w, proto, pbOut); err != nil {
+		if err = writeProto(w, proto, modPath); err != nil {
 			return err
 		}
 		defer removeProtoOnError(proto.path, &err)
