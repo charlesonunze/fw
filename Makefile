@@ -1,11 +1,15 @@
 ## Formats the code.
 format: fix-format fix-imports
 
+# The repository's Go modules.
+MODULES := . transport/grpc cmd/fw adapters/chi adapters/gin
+
 ## Formats the code.
 fix-format:
 	${call colored,formatting is running...}
-	GOTOOLCHAIN=auto go vet ./...
-	GOTOOLCHAIN=auto go fmt ./...
+	for module in $(MODULES); do \
+		(cd $$module && GOTOOLCHAIN=auto go vet ./... && GOTOOLCHAIN=auto go fmt ./...) || exit 1; \
+	done
 
 ## Fix-imports order.
 fix-imports:

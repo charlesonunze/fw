@@ -5,7 +5,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/charlesonunze/fw/internal/hotreload"
+	"github.com/charlesonunze/fw/cmd/fw/internal/hotreload"
 
 	"github.com/spf13/cobra"
 )

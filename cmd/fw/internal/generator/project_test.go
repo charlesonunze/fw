@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -119,6 +120,20 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 			}
 			if err := runGo(".", "test", "./..."); err != nil {
 				t.Fatalf("generated %s project does not compile: %v", router, err)
+			}
+			// An HTTP app's module graph holds fw, the adapter and the
+			// router, but not the CLI's cobra or the gRPC transport's grpc.
+			// (x/mod, the CLI's other dependency, reaches gin's graph
+			// through gin's own dependencies.)
+			graph, err := exec.Command("go", "list", "-m", "all").Output()
+			if err != nil {
+				t.Fatalf("go list -m all: %v", err)
+			}
+			for _, line := range strings.Split(string(graph), "\n") {
+				switch module, _, _ := strings.Cut(line, " "); module {
+				case "github.com/spf13/cobra", "google.golang.org/grpc":
+					t.Errorf("generated %s project's module graph has %s", router, module)
+				}
 			}
 		})
 	}
@@ -278,7 +293,7 @@ func frameworkRoot(t *testing.T) string {
 	if !ok {
 		t.Fatal("could not determine generator test path")
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..", ".."))
 }
 
 func assertPortableLocalReplacements(t *testing.T, projectDir, router, fwPath string) {
@@ -299,6 +314,15 @@ func assertPortableLocalReplacements(t *testing.T, projectDir, router, fwPath st
 	wantFW := "replace github.com/charlesonunze/fw => " + relFWPath
 	if !strings.Contains(goMod, wantFW) {
 		t.Fatalf("go.mod missing relative fw replacement %q:\n%s", wantFW, goMod)
+	}
+
+	relGRPCPath, err := relativeReplacementPath(projectDir, filepath.Join(fwPath, "transport", "grpc"))
+	if err != nil {
+		t.Fatalf("relativeReplacementPath(gRPC transport) error = %v", err)
+	}
+	wantGRPC := "replace github.com/charlesonunze/fw/transport/grpc => " + relGRPCPath
+	if !strings.Contains(goMod, wantGRPC) {
+		t.Fatalf("go.mod missing relative gRPC transport replacement %q:\n%s", wantGRPC, goMod)
 	}
 
 	if router == "" {

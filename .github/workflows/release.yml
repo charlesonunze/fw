@@ -6,6 +6,8 @@ on:
       - 'v*.*.*'
       - 'adapters/chi/v*.*.*'
       - 'adapters/gin/v*.*.*'
+      - 'transport/grpc/v*.*.*'
+      - 'cmd/fw/v*.*.*'
 
 permissions:
   contents: write
@@ -36,6 +38,14 @@ jobs:
             echo "directory=adapters/gin" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
             echo "release_name=Gin router adapter ${TAG##*/}" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^transport/grpc/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "directory=transport/grpc" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "release_name=gRPC transport ${TAG##*/}" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^cmd/fw/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "directory=cmd/fw" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "release_name=fw CLI ${TAG##*/}" >> "$GITHUB_OUTPUT"
           else
             echo "Unsupported release tag: $TAG" >&2
             exit 1
@@ -51,18 +61,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ needs.configure.outputs.directory }}/go.mod
-          cache: true
+          # The root module has no requirements, so it has no go.sum.
+          cache: ${{ needs.configure.outputs.directory != '.' }}
           cache-dependency-path: ${{ needs.configure.outputs.directory }}/go.sum
 
       - name: Vet, build, and test
         env:
           MODULE_DIRECTORY: ${{ needs.configure.outputs.directory }}
         run: |
-          if [[ "$MODULE_DIRECTORY" == "." ]]; then
-            cd "$MODULE_DIRECTORY"
-          else
+          cd "$MODULE_DIRECTORY"
+          # A module that builds against the local fw is tested against the
+          # fw release it requires instead.
+          if grep -q '^replace github.com/charlesonunze/fw =>' go.mod; then
             release_directory=$(mktemp -d)
-            cp -R "$MODULE_DIRECTORY/." "$release_directory"
+            cp -R . "$release_directory"
             cd "$release_directory"
             go mod edit -dropreplace=github.com/charlesonunze/fw
             go mod download github.com/charlesonunze/fw
@@ -74,9 +86,10 @@ jobs:
           go test -race -count=1 ./...
 
       - name: Build and smoke-test CLI
-        if: needs.configure.outputs.directory == '.'
+        if: needs.configure.outputs.directory == 'cmd/fw'
+        working-directory: cmd/fw
         run: |
-          go build -o "$RUNNER_TEMP/fw" ./cmd/fw
+          go build -o "$RUNNER_TEMP/fw" .
           "$RUNNER_TEMP/fw" --help
 
   release:

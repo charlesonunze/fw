@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charlesonunze/fw/internal/hotreload"
+	"github.com/charlesonunze/fw/cmd/fw/internal/hotreload"
 )
 
 func assertDevelopmentFiles(t *testing.T, output string) {

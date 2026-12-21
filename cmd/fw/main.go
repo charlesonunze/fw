@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/charlesonunze/fw/internal/cli"
+	"github.com/charlesonunze/fw/cmd/fw/internal/cli"
 )
 
 func main() {

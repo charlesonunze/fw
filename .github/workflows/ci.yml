@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Check formatting
         run: |
@@ -36,6 +36,10 @@ jobs:
         include:
           - name: Framework
             directory: .
+          - name: gRPC Transport
+            directory: transport/grpc
+          - name: CLI
+            directory: cmd/fw
           - name: Chi Adapter
             directory: adapters/chi
           - name: Gin Adapter
@@ -46,7 +50,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ matrix.directory }}/go.mod
-          cache: true
+          # The root module has no requirements, so it has no go.sum.
+          cache: ${{ matrix.directory != '.' }}
           cache-dependency-path: ${{ matrix.directory }}/go.sum
 
       - name: Vet
@@ -58,13 +63,14 @@ jobs:
         run: go build ./...
 
       - name: Build and smoke-test CLI
-        if: matrix.directory == '.'
+        if: matrix.directory == 'cmd/fw'
+        working-directory: cmd/fw
         run: |
-          go build -o "$RUNNER_TEMP/fw" ./cmd/fw
+          go build -o "$RUNNER_TEMP/fw" .
           "$RUNNER_TEMP/fw" --help
 
       - name: Install protobuf tools for generator tests
-        if: matrix.directory == '.'
+        if: matrix.directory == 'cmd/fw'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler

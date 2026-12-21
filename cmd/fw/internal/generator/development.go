@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/charlesonunze/fw/internal/hotreload"
+	"github.com/charlesonunze/fw/cmd/fw/internal/hotreload"
 )
 
 const projectGitignore = `# Air

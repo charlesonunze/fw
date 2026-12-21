@@ -3,7 +3,7 @@ package cli
 import (
 	"fmt"
 
-	"github.com/charlesonunze/fw/internal/generator"
+	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
 
 	"github.com/spf13/cobra"
 )
