@@ -6,8 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/mod/modfile"
 )
 
 func TestCheckProtoToolsReportsMissingTools(t *testing.T) {
@@ -17,10 +20,8 @@ func TestCheckProtoToolsReportsMissingTools(t *testing.T) {
 	if err == nil {
 		t.Fatal("checkProtoTools() error = nil, want missing tools error")
 	}
-	for _, tool := range []string{"protoc", "protoc-gen-go", "protoc-gen-go-grpc"} {
-		if !strings.Contains(err.Error(), tool) {
-			t.Errorf("checkProtoTools() error %q does not mention %s", err, tool)
-		}
+	if want := "missing protoc: install it from https://protobuf.dev/installation/"; !strings.Contains(err.Error(), want) {
+		t.Errorf("checkProtoTools() error %q, want it to contain %q", err, want)
 	}
 }
 
@@ -94,6 +95,7 @@ func TestGenerateProtoRegeneratesEveryProtoFile(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
 	// A file where fw v0.5 put it, two files for one module with any names,
 	// and a vendored file whose Go code is in another module.
 	writeFixture(t, filepath.Join("proto", "user.proto"), userProto)
@@ -202,6 +204,7 @@ func TestNewProtoGeneratesPrefixedFiles(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
 
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
@@ -229,5 +232,72 @@ func TestNewProtoGeneratesPrefixedFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(generated); err != nil {
 		t.Fatalf("regenerating did not recreate %s: %v", generated, err)
+	}
+}
+
+func TestProtocPluginsComeFromGoMod(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping go get in short mode")
+	}
+	t.Setenv("GOWORK", "off")
+	t.Chdir(t.TempDir())
+	// A project that already builds with an older protobuf runtime.
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n\nrequire google.golang.org/protobuf v1.36.11\n")
+	writeFixture(t, "app.go", "package app\n\nimport _ \"google.golang.org/protobuf/proto\"\n")
+	if err := runGo(".", "mod", "tidy"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	flags, err := protocPluginFlags(&out)
+	if err != nil {
+		t.Fatalf("protocPluginFlags() error = %v", err)
+	}
+	if want := "  edit   go mod (tool protoc-gen-go, protoc-gen-go-grpc)\n"; out.String() != want {
+		t.Errorf("protocPluginFlags() printed %q, want %q", out.String(), want)
+	}
+	content, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := modfile.Parse("go.mod", content, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tools []string
+	for _, tool := range file.Tool {
+		tools = append(tools, tool.Path)
+	}
+	slices.Sort(tools)
+	if want := []string{protocGenGoGRPC, protocGenGo}; !slices.Equal(tools, want) {
+		t.Errorf("go.mod tools = %v, want %v", tools, want)
+	}
+	versions := requirements(t, "go.mod")
+	if got := versions["google.golang.org/protobuf"]; got != "v1.36.11" {
+		t.Errorf("go.mod requires protobuf %s, want the project's v1.36.11 kept", got)
+	}
+	if got := versions["google.golang.org/grpc/cmd/protoc-gen-go-grpc"]; got != protocGenGoGRPCVersion {
+		t.Errorf("go.mod requires protoc-gen-go-grpc %s, want %s", got, protocGenGoGRPCVersion)
+	}
+	if len(flags) != 2 {
+		t.Fatalf("protocPluginFlags() = %q, want one flag per plugin", flags)
+	}
+	for i, name := range []string{"protoc-gen-go", "protoc-gen-go-grpc"} {
+		plugin, ok := strings.CutPrefix(flags[i], "--plugin="+name+"=")
+		if !ok {
+			t.Fatalf("flag %q doesn't name %s", flags[i], name)
+		}
+		if info, err := os.Stat(plugin); err != nil || info.Mode()&0o111 == 0 {
+			t.Errorf("%s at %s isn't an executable file: %v", name, plugin, err)
+		}
+	}
+
+	// The second run finds the tools and adds nothing.
+	out.Reset()
+	if _, err := protocPluginFlags(&out); err != nil {
+		t.Fatalf("protocPluginFlags() again: %v", err)
+	}
+	if out.Len() > 0 {
+		t.Errorf("protocPluginFlags() again printed %q, want nothing", out.String())
 	}
 }

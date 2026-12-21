@@ -69,13 +69,12 @@ jobs:
           go build -o "$RUNNER_TEMP/fw" .
           "$RUNNER_TEMP/fw" --help
 
-      - name: Install protobuf tools for generator tests
+      # The generator runs the protoc plugins from each project's go.mod.
+      - name: Install protoc for generator tests
         if: matrix.directory == 'cmd/fw'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
 
       - name: Test
         working-directory: ${{ matrix.directory }}

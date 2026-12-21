@@ -226,6 +226,7 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 		t.Skip(err)
 	}
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
 
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
 		t.Fatalf("NewModule() error = %v", err)
@@ -327,8 +328,8 @@ func TestNewModuleGRPCChecksToolsBeforeCreatingFiles(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
-	if err == nil || !strings.Contains(err.Error(), "missing protobuf tools") {
-		t.Fatalf("NewModule() error = %v, want missing tools error", err)
+	if err == nil || !strings.Contains(err.Error(), "missing protoc") {
+		t.Fatalf("NewModule() error = %v, want missing protoc error", err)
 	}
 	if _, err := os.Lstat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("module directories created without protobuf tools; stat error = %v", err)
