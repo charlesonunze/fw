@@ -285,7 +285,7 @@ func TestRegisterServiceAfterStartFails(t *testing.T) {
 	}
 }
 
-func TestRegisterModulesAfterStartPanics(t *testing.T) {
+func TestRegisterModulesAfterStartFails(t *testing.T) {
 	app := New(Config{Logger: discardLogger()})
 	stop := startRunningApp(t, app)
 	defer func() {
@@ -294,13 +294,9 @@ func TestRegisterModulesAfterStartPanics(t *testing.T) {
 		}
 	}()
 
-	recovered := func() (value any) {
-		defer func() { value = recover() }()
-		app.RegisterModules(&hookModule{name: "late", events: &eventRecorder{}})
-		return nil
-	}()
-	if message, _ := recovered.(string); !strings.Contains(message, "RegisterModules called after Start") {
-		t.Fatalf("RegisterModules() after Start recovered %v, want a panic naming the misuse", recovered)
+	err := app.RegisterModules(&hookModule{name: "late", events: &eventRecorder{}})
+	if err == nil || !strings.Contains(err.Error(), "register modules before Start") {
+		t.Fatalf("RegisterModules() after Start error = %v, want one naming the misuse", err)
 	}
 	if report := app.evaluateHealth(t.Context()); len(report.Modules) != 0 {
 		t.Fatalf("readiness modules = %v, want the rejected module left out", report.Modules)
@@ -324,10 +320,7 @@ func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
 			name := fmt.Sprintf("late-%d", i)
 			for range 20 {
 				_ = app.RegisterService(&hookService{name: name, events: &eventRecorder{}})
-				func() {
-					defer func() { _ = recover() }()
-					app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
-				}()
+				_ = app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
 			}
 		})
 	}
@@ -346,7 +339,9 @@ func TestRegistrationBeforeStartIsSafeForConcurrentUse(t *testing.T) {
 			if err := app.RegisterService(&hookService{name: name, events: &eventRecorder{}}); err != nil {
 				t.Errorf("RegisterService(%s) error = %v", name, err)
 			}
-			app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
+			if err := app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}}); err != nil {
+				t.Errorf("RegisterModules(%s) error = %v", name, err)
+			}
 		})
 	}
 	wg.Wait()

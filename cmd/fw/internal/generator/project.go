@@ -252,7 +252,9 @@ func main() {
 	})
 
 	// fw generate module adds each new module to modules.All.
-	app.RegisterModules(modules.All()...)
+	if err := app.RegisterModules(modules.All()...); err != nil {
+		log.Fatal(err)
+	}
 
 	if err := app.Start(ctx); err != nil {
 		log.Fatal(err)

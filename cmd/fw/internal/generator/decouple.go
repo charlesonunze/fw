@@ -718,9 +718,9 @@ func main() {
 	var _ fwgrpc.Module = module
 	{{- end }}
 
-	app.RegisterModules(
-		module,
-	)
+	if err := app.RegisterModules(module); err != nil {
+		log.Fatal(err)
+	}
 
 	if err := app.Start(ctx); err != nil {
 		log.Fatal(err)
