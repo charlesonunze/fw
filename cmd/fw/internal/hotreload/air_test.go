@@ -29,6 +29,9 @@ func TestEnsureConfigCreatesCurrentAirConfig(t *testing.T) {
 		`entrypoint = ["./tmp/main"]`,
 		`[build.windows]`,
 		`clean_on_exit = true`,
+		// Long enough for fw's 30-second shutdown budget.
+		`kill_delay = "35s"`,
+		`send_interrupt = true`,
 	} {
 		if !strings.Contains(config, want) {
 			t.Errorf("generated Air configuration missing %q:\n%s", want, config)
