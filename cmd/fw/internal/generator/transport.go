@@ -93,6 +93,7 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		if err = writeProto(w, proto, modPath); err != nil {
 			return err
 		}
+		requireGRPCTransport(w)
 		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", n.Kebab, n.Package, n.Pascal)
 		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
 		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")

@@ -198,6 +198,14 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		if err = addLocalReplacements(output, replacementRouter, localFWPath); err != nil {
 			return err
 		}
+	} else {
+		pinned := []string{fwImportPath, grpcTransportModule}
+		if transport == "http" {
+			pinned[1] = adapterModule(router)
+		}
+		if err = pinFWModules(os.Stdout, output, pinned...); err != nil {
+			return err
+		}
 	}
 
 	imports, err := findSourceImports(filepath.Join(output, "internal"), modPath)

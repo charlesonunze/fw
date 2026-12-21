@@ -120,6 +120,9 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 			return err
 		}
 	}
+	if transport == ModuleTransportGRPC {
+		requireGRPCTransport(w)
+	}
 
 	fmt.Fprintf(w, "\nModule %q created at %s\n", n.Kebab, base)
 	fmt.Fprintf(w, "  package %s, type %s", n.Package, n.Pascal)

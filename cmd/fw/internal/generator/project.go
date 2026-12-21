@@ -77,6 +77,8 @@ func NewProject(name, modulePath, router, localFWPath string) (err error) {
 		if err = addLocalReplacements(name, router, localFWPath); err != nil {
 			return err
 		}
+	} else if err = pinFWModules(os.Stdout, name, fwImportPath, adapterModule(router)); err != nil {
+		return err
 	}
 
 	fmt.Printf("  tidy   go mod\n")
@@ -133,10 +135,9 @@ func addLocalReplacements(projectDir, router, localFWPath string) error {
 		if err != nil {
 			return fmt.Errorf("resolve local %s adapter replacement: %w", router, err)
 		}
-		adapterModule := "github.com/charlesonunze/fw/adapters/" + router
 		args = append(args,
-			"-require="+adapterModule+"@v0.0.0",
-			"-replace="+adapterModule+"="+adapterPath,
+			"-require="+adapterModule(router)+"@v0.0.0",
+			"-replace="+adapterModule(router)+"="+adapterPath,
 		)
 	}
 	if err := runGo(projectDir, args...); err != nil {
