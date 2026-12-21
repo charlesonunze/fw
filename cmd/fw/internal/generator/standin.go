@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -120,6 +121,109 @@ func newStandIn(dir, transport string) (standIn, error) {
 		return standIn{}, err
 	}
 	return standIn{names: n, display: data.Display, envVar: data.EnvVar, files: files}, nil
+}
+
+// standInsFor reads a stand-in for each of the modules in deps, which the
+// module whose package is pkg imports. It skips, with the reason, each one
+// it can't copy, and each whose package the modules file couldn't import
+// beside the module's and fw.
+func standInsFor(deps []string, pkg, transport string) ([]standIn, []string) {
+	used := map[string]bool{"fw": true, pkg: true}
+	var standIns []standIn
+	var skipped []string
+	for _, dep := range deps {
+		s, err := newStandIn(dep, transport)
+		if err == nil && used[s.Package] {
+			err = fmt.Errorf("the modules file already imports a package named %s", s.Package)
+		}
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("no stand-in for %s: %v", dep, err))
+			continue
+		}
+		used[s.Package] = true
+		standIns = append(standIns, s)
+	}
+	return standIns, skipped
+}
+
+// missingUse is a use, in a decoupled module, of something its stand-in
+// doesn't declare, such as user.NewMemoryRepository.
+type missingUse struct {
+	file string
+	line int
+	name string
+}
+
+// findMissingUses finds the uses, in the Go files under dir, of what the
+// stand-ins don't declare. moduleName is the new project's module path.
+func findMissingUses(dir, moduleName string, standIns []standIn) ([]missingUse, error) {
+	type standInPackage struct {
+		name     string
+		declared map[string]bool
+	}
+	packages := map[string]standInPackage{}
+	for _, s := range standIns {
+		declared := map[string]bool{}
+		for _, file := range s.files {
+			parsed, err := parser.ParseFile(token.NewFileSet(), file.path, file.content, parser.SkipObjectResolution)
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", file.path, err)
+			}
+			for _, name := range packageDeclarations(parsed) {
+				declared[name] = true
+			}
+		}
+		packages[moduleName+"/internal/modules/"+s.Dir] = standInPackage{name: s.Package, declared: declared}
+	}
+
+	var missing []missingUse
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
+			return err
+		}
+		// Resolving objects tells a variable named like a package from it.
+		fileSet := token.NewFileSet()
+		file, err := parser.ParseFile(fileSet, path, nil, 0)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		imported := map[string]map[string]bool{}
+		for _, spec := range file.Imports {
+			importPath, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return fmt.Errorf("parse import in %s: %w", path, err)
+			}
+			standIn, ok := packages[importPath]
+			if !ok {
+				continue
+			}
+			name := standIn.name
+			if spec.Name != nil {
+				name = spec.Name.Name
+			}
+			imported[name] = standIn.declared
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			selector, ok := node.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			qualifier, ok := selector.X.(*ast.Ident)
+			if !ok || qualifier.Obj != nil {
+				return true
+			}
+			if declared, ok := imported[qualifier.Name]; ok && !declared[selector.Sel.Name] {
+				missing = append(missing, missingUse{
+					file: path,
+					line: fileSet.PositionFor(selector.Pos(), false).Line,
+					name: qualifier.Name + "." + selector.Sel.Name,
+				})
+			}
+			return true
+		})
+		return nil
+	})
+	return missing, err
 }
 
 // envVar returns the variable that holds the address of the service of the

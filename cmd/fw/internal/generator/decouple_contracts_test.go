@@ -139,7 +139,7 @@ func TestRestructureModulePreservesAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := restructureModule("user", "example.com/app", "user-service", "output"); err != nil {
+	if err := restructureModule("user", "example.com/app", "user-service", "output", nil); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range files {

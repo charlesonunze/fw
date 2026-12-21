@@ -343,3 +343,185 @@ var _ ledger.Entry
 		t.Errorf("wrote a stand-in for ledger: %v", err)
 	}
 }
+
+// TestDecoupledModuleUsesItsStandIns decouples a module that depends on
+// another as modules do, through Imports, Init and the other's types and
+// errors, then builds, vets and tests the result.
+func TestDecoupledModuleUsesItsStandIns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping decoupled project compilation in short mode")
+	}
+	t.Setenv("GOWORK", "off")
+	root := frameworkRoot(t)
+	for _, tt := range []struct{ transport, envVar string }{
+		{"http", "USER_URL"},
+		{"grpc", "USER_ADDR"},
+	} {
+		t.Run(tt.transport, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			cfg := ModuleConfig{Router: routerChi}
+			if tt.transport == "grpc" {
+				cfg.Transport = ModuleTransportNone
+			}
+			for _, name := range []string{"user", "order"} {
+				if err := NewModule(io.Discard, name, "example.com/app", cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.transport == "grpc" {
+				writeFixture(t, filepath.Join("internal", "modules", "order", "order_grpc.go"), `package order
+
+import "google.golang.org/grpc"
+
+func (*Module) RegisterGRPC(*grpc.Server) {}
+`)
+			}
+			useUserInOrder(t)
+
+			var summary bytes.Buffer
+			if err := DecoupleModule(&summary, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: tt.transport, Router: routerChi, LocalFW: root}); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(summary.String(), "warn") {
+				t.Errorf("summary warns:\n%s", summary.String())
+			}
+			if want := "and set " + tt.envVar + " to its address."; !strings.Contains(summary.String(), want) {
+				t.Errorf("summary missing %q:\n%s", want, summary.String())
+			}
+			for path, wants := range map[string][]string{
+				filepath.Join("internal", "modules", "order", "order_module.go"): {`"example.com/order-service/internal/modules/user"`},
+				filepath.Join("internal", "modules", "order", "order_users.go"):  {`"example.com/order-service/internal/modules/user"`},
+				modulesFile: {`"example.com/order-service/internal/modules/user"`, "order.New(),\n\t\tuser.New(),\n"},
+			} {
+				content, err := os.ReadFile(filepath.Join("output", path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, want := range wants {
+					if !strings.Contains(string(content), want) {
+						t.Errorf("%s missing %q:\n%s", path, want, content)
+					}
+				}
+			}
+			for _, args := range [][]string{
+				{"mod", "tidy"},
+				{"build", "./..."},
+				{"vet", "./..."},
+				{"test", "-count=1", "./..."},
+			} {
+				if err := runGo("output", args...); err != nil {
+					t.Fatalf("go %s in the decoupled service: %v", strings.Join(args, " "), err)
+				}
+			}
+		})
+	}
+}
+
+// useUserInOrder makes the generated order module depend on the user
+// module: it imports it, resolves its service in Init, and uses its types
+// and errors.
+func useUserInOrder(t *testing.T) {
+	t.Helper()
+	path := filepath.Join("internal", "modules", "order", "order_module.go")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := string(content)
+	for _, edit := range []struct{ old, new string }{
+		{"\t\"github.com/charlesonunze/fw\"\n)", "\t\"github.com/charlesonunze/fw\"\n\n\t\"example.com/app/internal/modules/user\"\n)"},
+		{"\tlogger  *slog.Logger\n}", "\tlogger  *slog.Logger\n\tusers   user.Service\n}"},
+		{"Imports() []fw.ModuleName { return nil }", "Imports() []fw.ModuleName { return []fw.ModuleName{user.Name} }"},
+		{"func (m *Module) Init(context.Context, *fw.Deps) error { return nil }", `func (m *Module) Init(_ context.Context, deps *fw.Deps) error {
+	users, err := fw.GetService[user.Service](deps.Services)
+	if err != nil {
+		return err
+	}
+	m.users = users
+	return nil
+}`},
+	} {
+		if !strings.Contains(updated, edit.old) {
+			t.Fatalf("%s has no %q:\n%s", path, edit.old, updated)
+		}
+		updated = strings.Replace(updated, edit.old, edit.new, 1)
+	}
+	writeFixture(t, path, updated)
+	writeFixture(t, filepath.Join("internal", "modules", "order", "order_users.go"), `package order
+
+import (
+	"context"
+	"errors"
+
+	"example.com/app/internal/modules/user"
+)
+
+// owner returns the user who placed an order, or user.ErrNotFound.
+func (m *Module) owner(ctx context.Context, id string) (*user.User, error) {
+	found, err := m.users.GetByID(ctx, id)
+	if errors.Is(err, user.ErrNotFound) {
+		return nil, err
+	}
+	return found, err
+}
+`)
+}
+
+func TestDecoupleReportsWhatTheStandInsLack(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	for _, name := range []string{"user", "order"} {
+		if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixture(t, filepath.Join("internal", "modules", "order", "order_users.go"), `package order
+
+import (
+	"example.com/app/internal/modules/user"
+	userpb "example.com/app/internal/modules/user/pb"
+)
+
+func users() user.Service {
+	return user.NewService(user.NewMemoryRepository())
+}
+
+func shadowed() string {
+	user := struct{ Email string }{}
+	return user.Email
+}
+
+var _ *userpb.User
+`)
+	writeFixture(t, filepath.Join("internal", "modules", "order", "order_alias_test.go"), `package order
+
+import u "example.com/app/internal/modules/user"
+
+var _ = u.NewMemoryRepository
+var _ u.User
+`)
+	var summary bytes.Buffer
+	if err := DecoupleModule(&summary, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
+		t.Fatal(err)
+	}
+	users := filepath.Join("output", "internal", "modules", "order", "order_users.go")
+	for _, want := range []string{
+		"  warn   copied Go files use what the stand-ins don't declare:\n",
+		users + ":9: user.NewService\n",
+		users + ":9: user.NewMemoryRepository\n",
+		filepath.Join("output", "internal", "modules", "order", "order_alias_test.go") + ":5: u.NewMemoryRepository\n",
+		// Rewriting the user import sorts it after this one.
+		users + ":4: example.com/app/internal/modules/user/pb\n",
+		"Add what the lines listed above use to the stand-ins, or change those lines.",
+	} {
+		if !strings.Contains(summary.String(), want) {
+			t.Errorf("summary missing %q:\n%s", want, summary.String())
+		}
+	}
+	for _, unwanted := range []string{"user.Service", "user.Email", "u.User", ": example.com/app/internal/modules/user\n"} {
+		if strings.Contains(summary.String(), unwanted) {
+			t.Errorf("summary reports %q:\n%s", unwanted, summary.String())
+		}
+	}
+}

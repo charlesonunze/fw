@@ -131,8 +131,8 @@ import (
 			for _, want := range []string{
 				"copied Go files still import source-project packages:",
 				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":4: example.com/app/internal/database",
-				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":5: example.com/app/internal/modules/user",
-				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":6: example.com/app/internal/services/postgres",
+				// The rewritten imports sort after the ones left.
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":5: example.com/app/internal/services/postgres",
 				"These imports were not migrated.",
 				"A replace directive does not bypass Go's internal-package visibility rules.",
 				"Resolve the source-project imports listed above",
@@ -141,8 +141,10 @@ import (
 					t.Errorf("output missing %q:\n%s", want, output)
 				}
 			}
-			if strings.Contains(output, "example.com/app/internal/modules/order/pb") {
-				t.Errorf("reported a rewritten import:\n%s", output)
+			for _, rewritten := range []string{"example.com/app/internal/modules/order/pb", "example.com/app/internal/modules/user\n"} {
+				if strings.Contains(output, rewritten) {
+					t.Errorf("reported %s, which was rewritten:\n%s", strings.TrimSpace(rewritten), output)
+				}
 			}
 			original, err := os.ReadFile("internal/modules/order/order_dependencies.go")
 			if err != nil || string(original) != source {
@@ -155,7 +157,7 @@ import (
 			for _, want := range []string{
 				"example.com/order-service/internal/modules/order/pb",
 				"example.com/app/internal/database",
-				"example.com/app/internal/modules/user",
+				"example.com/order-service/internal/modules/user",
 				"example.com/app/internal/services/postgres",
 			} {
 				if !strings.Contains(string(copied), want) {

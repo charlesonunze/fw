@@ -113,10 +113,16 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 		return err
 	}
 
-	// 3. Find the modules it imports.
+	// 3. Find the modules it imports, and read a stand-in for each, which
+	// keeps the module's contract and calls its service remotely.
 	deps, err := detectDeps(n.Dir, modPath)
 	if err != nil {
 		return fmt.Errorf("failed to detect dependencies: %w", err)
+	}
+	standIns, skipped := standInsFor(deps, n.Package, transport)
+	standInDirs := make([]string, 0, len(standIns))
+	for _, s := range standIns {
+		standInDirs = append(standInDirs, s.Dir)
 	}
 
 	goVersion, err := detectGoVersion()
@@ -140,9 +146,10 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 	defer cleanupGeneratedDir(output, &err)
 
 	// 4. Copy the module to the same directory of the new project, and its
-	// proto files to proto/, rewriting its imports and their go_package.
+	// proto files to proto/, rewriting its imports and their go_package. Its
+	// imports of the modules it uses now name their stand-ins.
 	fmt.Fprintf(w, "  copy   internal/modules/%s → %s\n", n.Dir, filepath.Join(output, "internal", "modules", n.Dir))
-	if err = restructureModule(n.Dir, modPath, data.ModuleName, output); err != nil {
+	if err = restructureModule(n.Dir, modPath, data.ModuleName, output, standInDirs); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
 	}
 	for _, proto := range protos {
@@ -153,26 +160,21 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 		}
 	}
 
-	// 5. Write a stand-in for each module it imports, which keeps the
-	// module's contract and calls its service remotely.
-	var standIns []standIn
-	for _, dep := range deps {
-		s, err := newStandIn(dep, transport)
-		if err != nil {
-			fmt.Fprintf(w, "  warn   no stand-in for %s: %v\n", dep, err)
-			continue
-		}
+	// 5. Write the stand-ins.
+	for _, reason := range skipped {
+		fmt.Fprintf(w, "  warn   %s\n", reason)
+	}
+	for _, s := range standIns {
 		for _, file := range s.files {
 			fmt.Fprintf(w, "  create %s\n", file.path)
 			if err := writeFileExclusive(filepath.Join(output, file.path), file.content, 0o644); err != nil {
 				return err
 			}
 		}
-		standIns = append(standIns, s)
 	}
 
 	// 6. Write the files a fw new project starts with: the same cmd/main.go,
-	// and a modules file that lists the module.
+	// and a modules file that lists the module and its stand-ins.
 	mainPath := filepath.Join("cmd", "main.go")
 	fmt.Fprintf(w, "  create %s\n", mainPath)
 	if err = writeTemplate(filepath.Join(output, mainPath), projectMainTmpl, projectData{
@@ -186,6 +188,12 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 	modules, err := addToModulesFile([]byte(modulesFileContent), data.ModuleName+"/internal/modules/"+n.Dir, n.Package)
 	if err != nil {
 		return fmt.Errorf("list the module in %s: %w", modulesFile, err)
+	}
+	for _, s := range standIns {
+		modules, err = addToModulesFile(modules, data.ModuleName+"/internal/modules/"+s.Dir, s.Package)
+		if err != nil {
+			return fmt.Errorf("list the %s stand-in in %s: %w", s.Dir, modulesFile, err)
+		}
 	}
 	fmt.Fprintf(w, "  create %s\n", modulesFile)
 	if err = writeFileExclusive(filepath.Join(output, modulesFile), modules, 0o644); err != nil {
@@ -227,6 +235,10 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 	if err != nil {
 		return fmt.Errorf("inspect copied imports: %w", err)
 	}
+	missing, err := findMissingUses(filepath.Join(output, "internal", "modules", n.Dir), data.ModuleName, standIns)
+	if err != nil {
+		return fmt.Errorf("inspect what the module uses of its stand-ins: %w", err)
+	}
 
 	// 7. Print summary
 	fmt.Fprintf(w, "\nModule %q scaffolded → %s\n\n", n.Kebab, output)
@@ -239,14 +251,26 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 		fmt.Fprintln(w, "         A replace directive does not bypass Go's internal-package visibility rules.")
 		fmt.Fprintln(w)
 	}
+	if len(missing) > 0 {
+		fmt.Fprintln(w, "  warn   copied Go files use what the stand-ins don't declare:")
+		for _, use := range missing {
+			fmt.Fprintf(w, "         %s:%d: %s\n", use.file, use.line, use.name)
+		}
+		fmt.Fprintln(w, "         A stand-in copies only Service, the types it mentions and the exported errors.")
+		fmt.Fprintln(w)
+	}
 	fmt.Fprintf(w, "Next steps:\n\n")
 	step := 1
 	for _, s := range standIns {
-		fmt.Fprintf(w, "  %d. Write the calls to the %s service in %s\n", step, s.display, filepath.Join(output, s.clientFile()))
+		fmt.Fprintf(w, "  %d. Write the calls to the %s service in %s, and set %s to its address.\n", step, s.display, filepath.Join(output, s.clientFile()), s.envVar)
 		step++
 	}
 	if len(imports) > 0 {
 		fmt.Fprintf(w, "  %d. Resolve the source-project imports listed above and wire application services.\n", step)
+		step++
+	}
+	if len(missing) > 0 {
+		fmt.Fprintf(w, "  %d. Add what the lines listed above use to the stand-ins, or change those lines.\n", step)
 		step++
 	}
 	fmt.Fprintf(w, "  %d. cd %s && go mod tidy && go build ./...\n\n", step, output)
@@ -530,12 +554,24 @@ func writeGoMod(output, moduleName, goVersion string) error {
 }
 
 // restructureModule copies a module to the same directory of the standalone
-// service, internal/modules/<name>, and rewrites the imports of its own
-// packages to the new module path.
-func restructureModule(name, modPath, moduleName, output string) error {
+// service, internal/modules/<name>. It moves the imports of the module's own
+// packages to the new module path, and the import of each module in
+// standIns to that module's stand-in there. Imports of those modules'
+// subpackages stay as they are.
+func restructureModule(name, modPath, moduleName, output string, standIns []string) error {
 	srcBase := filepath.Join("internal", "modules", name)
-	oldImportRoot := modPath + "/internal/modules/" + name
-	newImportRoot := moduleName + "/internal/modules/" + name
+	ownRoot := modPath + "/internal/modules/" + name
+	rewrite := func(importPath string) (string, bool) {
+		if importPath == ownRoot || strings.HasPrefix(importPath, ownRoot+"/") {
+			return moduleName + strings.TrimPrefix(importPath, modPath), true
+		}
+		for _, dep := range standIns {
+			if importPath == modPath+"/internal/modules/"+dep {
+				return moduleName + "/internal/modules/" + dep, true
+			}
+		}
+		return "", false
+	}
 
 	return filepath.Walk(srcBase, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -561,7 +597,7 @@ func restructureModule(name, modPath, moduleName, output string) error {
 		}
 
 		if strings.HasSuffix(path, ".go") {
-			content, err = rewriteModuleImports(path, content, oldImportRoot, newImportRoot)
+			content, err = rewriteModuleImports(path, content, rewrite)
 			if err != nil {
 				return err
 			}
@@ -570,7 +606,9 @@ func restructureModule(name, modPath, moduleName, output string) error {
 	})
 }
 
-func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) ([]byte, error) {
+// rewriteModuleImports moves each import of a Go file for which rewrite
+// returns a new path.
+func rewriteModuleImports(path string, content []byte, rewrite func(importPath string) (string, bool)) ([]byte, error) {
 	fileSet := token.NewFileSet()
 	file, err := parser.ParseFile(fileSet, path, content, parser.ParseComments)
 	if err != nil {
@@ -583,10 +621,11 @@ func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) 
 		if err != nil {
 			return nil, fmt.Errorf("parse import in %s: %w", path, err)
 		}
-		if importPath != oldRoot && !strings.HasPrefix(importPath, oldRoot+"/") {
+		newPath, ok := rewrite(importPath)
+		if !ok {
 			continue
 		}
-		spec.Path.Value = strconv.Quote(newRoot + strings.TrimPrefix(importPath, oldRoot))
+		spec.Path.Value = strconv.Quote(newPath)
 		changed = true
 	}
 	if !changed {

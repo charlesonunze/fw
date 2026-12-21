@@ -269,7 +269,7 @@ import "example.com/app/internal/modules/order/pb"
 `)
 
 	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output); err != nil {
+	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
 		t.Fatalf("restructureModule() error = %v", err)
 	}
 
@@ -295,7 +295,7 @@ const documentation = "example.com/app/internal/modules/order/pb"
 `)
 
 	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output); err != nil {
+	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
 		t.Fatalf("restructureModule() error = %v", err)
 	}
 	content, err := os.ReadFile(filepath.Join(output, "internal", "modules", "order", "order_service.go"))
