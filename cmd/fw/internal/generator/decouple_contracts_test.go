@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -9,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestDecoupleModuleIncludesGeneratedServiceMethods(t *testing.T) {
+func TestDecoupleGeneratesStandInsForDependencies(t *testing.T) {
 	for _, transport := range []string{"http", "grpc"} {
 		t.Run(transport, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -33,28 +34,52 @@ import "google.golang.org/grpc"
 func (*Module) RegisterGRPC(*grpc.Server) {}
 `)
 			}
-			if err := DecoupleModule("order", "example.com/app", "output", ":8081", transport, routerChi, ""); err != nil {
+			var summary bytes.Buffer
+			if err := DecoupleModule(&summary, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: transport, Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
-			content, err := os.ReadFile("output/internal/clients/user/client.go")
-			if err != nil {
-				t.Fatal(err)
+			address, credentials := `os.Getenv("USER_URL")`, "Timeout: 10 * time.Second"
+			if transport == "grpc" {
+				address, credentials = `os.Getenv("USER_ADDR")`, `credentials.NewClientTLSFromCert(nil, "")`
 			}
-			for _, method := range []string{"Create", "GetByID"} {
-				if !strings.Contains(string(content), method+"(ctx context.Context) error") {
-					t.Errorf("client scaffold missing %s method:\n%s", method, content)
+			for path, wants := range map[string][]string{
+				"user_service.go": {
+					"type Service interface {\n\tfw.Service\n",
+					"type User struct {",
+					`var ErrNotFound = errors.New("user not found")`,
+				},
+				"user_client.go": {
+					"func (c *client) Create(ctx context.Context, entity *User) error {",
+					"func (c *client) GetByID(ctx context.Context, id string) (*User, error) {",
+					credentials,
+				},
+				"user_module.go": {`const Name fw.ModuleName = "user"`, address},
+			} {
+				content, err := os.ReadFile(filepath.Join("output", "internal", "modules", "user", path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, want := range wants {
+					if !strings.Contains(string(content), want) {
+						t.Errorf("%s missing %q:\n%s", path, want, content)
+					}
 				}
 			}
+			if want := "Write the calls to the user service in " + filepath.Join("output", "internal", "modules", "user", "user_client.go"); !strings.Contains(summary.String(), want) {
+				t.Errorf("summary missing %q:\n%s", want, summary.String())
+			}
+			// go.mod keeps the source project's Go version, and the image
+			// builds with the newest patch release of its minor release.
 			for path, want := range map[string]string{
 				"go.mod":     "go 1.26.9",
-				"Dockerfile": "FROM golang:1.26.9-alpine",
+				"Dockerfile": "FROM golang:1.26-alpine AS build",
 			} {
 				content, err := os.ReadFile(filepath.Join("output", path))
 				if err != nil {
 					t.Fatal(err)
 				}
 				if !strings.Contains(string(content), want) {
-					t.Errorf("%s did not preserve the source Go version:\n%s", path, content)
+					t.Errorf("%s missing %q:\n%s", path, want, content)
 				}
 			}
 		})
@@ -116,11 +141,11 @@ func TestRestructureModulePreservesAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := restructureModule("user", "example.com/app", "user-service", "output"); err != nil {
+	if err := restructureModule("user", "example.com/app", "user-service", "output", nil); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range files {
-		path := filepath.Join("output/internal", path)
+		path := filepath.Join("output/internal/modules/user", path)
 		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Error(err)
@@ -168,7 +193,7 @@ func TestDecoupleModuleRejectsSymlinkedAssets(t *testing.T) {
 			if err := os.Symlink(target, link); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
-			err = DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
+			err = DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), "non-regular") {
 				t.Fatalf("error = %v, want non-regular file error", err)
 			}
@@ -198,7 +223,7 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
 				t.Fatal(err)
 			}
-			err := DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
+			err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want %q", err, tt.want)
 			}

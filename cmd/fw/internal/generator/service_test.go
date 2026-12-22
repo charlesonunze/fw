@@ -76,29 +76,6 @@ func TestNewServiceCreatesPrefixedApplicationService(t *testing.T) {
 	}
 }
 
-func captureStdout(t *testing.T, run func()) string {
-	t.Helper()
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe() error = %v", err)
-	}
-	original := os.Stdout
-	os.Stdout = writer
-	run()
-	os.Stdout = original
-	if err := writer.Close(); err != nil {
-		t.Fatalf("Close(stdout writer) error = %v", err)
-	}
-	content, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("ReadAll(stdout) error = %v", err)
-	}
-	if err := reader.Close(); err != nil {
-		t.Fatalf("Close(stdout reader) error = %v", err)
-	}
-	return string(content)
-}
-
 func TestNewServiceRejectsExistingService(t *testing.T) {
 	t.Chdir(t.TempDir())
 

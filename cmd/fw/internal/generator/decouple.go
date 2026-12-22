@@ -9,9 +9,11 @@ import (
 	"go/parser"
 	"go/token"
 	"go/version"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,27 +24,36 @@ import (
 
 type decoupleData struct {
 	names
-	ModuleName  string // e.g. "order-item-service"
+	ModuleName  string // the new module path, e.g. "github.com/acme/order-item-service"
 	Port        string // e.g. ":8081"
 	ExposedPort string // e.g. "8081"
-	GoVersion   string // e.g. "1.25.2"
-	Router      string // chi or gin
-	Transport   string // http or grpc
+	GoVersion   string // the source project's, e.g. "1.26.9"
 }
 
-type clientData struct {
-	DepName   string   // e.g. "user"
-	DepPascal string   // e.g. "User"
-	Methods   []string // e.g. ["GetUser", "CreateUser"]
+// DecoupleConfig says what fw decouple generates.
+type DecoupleConfig struct {
+	ModulePath string // the new service's Go module path
+	Output     string // its directory; empty means microservices/<name>
+	Port       string // its listen address
+	Transport  string // http or grpc
+	Router     string // chi or gin, for HTTP; empty reads .fw.json
+	LocalFW    string // a local fw checkout to build against, if any
 }
 
-// DecoupleModule generates a new standalone project for the target module.
-// An empty output means microservices/<name>.
-func DecoupleModule(name, modPath, output, port, transport, router, localFWPath string) (err error) {
+// DecoupleModule generates a standalone project for the module name of the
+// project at modPath.
+func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err error) {
+	output, port, transport, router, localFWPath := cfg.Output, cfg.Port, cfg.Transport, cfg.Router, cfg.LocalFW
 	if _, err := parseName(name); err != nil {
 		return err
 	}
 	if err := validateModulePath(modPath); err != nil {
+		return err
+	}
+	if cfg.ModulePath == "" {
+		return errors.New("the new service's module path is required: pass --module")
+	}
+	if err := validateModulePath(cfg.ModulePath); err != nil {
 		return err
 	}
 	if transport != "http" && transport != "grpc" {
@@ -102,10 +113,16 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		return err
 	}
 
-	// 3. Detect cross-module dependencies
+	// 3. Find the modules it imports, and read a stand-in for each, which
+	// keeps the module's contract and calls its service remotely.
 	deps, err := detectDeps(n.Dir, modPath)
 	if err != nil {
 		return fmt.Errorf("failed to detect dependencies: %w", err)
+	}
+	standIns, skipped := standInsFor(deps, n.Package, transport)
+	standInDirs := make([]string, 0, len(standIns))
+	for _, s := range standIns {
+		standInDirs = append(standInDirs, s.Dir)
 	}
 
 	goVersion, err := detectGoVersion()
@@ -114,73 +131,75 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 	data := decoupleData{
 		names:       n,
-		ModuleName:  n.Kebab + "-service",
+		ModuleName:  cfg.ModulePath,
 		Port:        port,
 		ExposedPort: exposedPort,
 		GoVersion:   goVersion,
-		Router:      router,
-		Transport:   transport,
+	}
+	protos, err := moduleProtos(n.Dir, modPath, data.ModuleName)
+	if err != nil {
+		return fmt.Errorf("find the module's proto files: %w", err)
 	}
 	if err := createGeneratedDir(output); err != nil {
 		return err
 	}
 	defer cleanupGeneratedDir(output, &err)
 
-	// 4. Restructure module files into a flat internal/ layout with rewritten imports
-	fmt.Printf("  copy   internal/modules/%s → %s/internal/\n", n.Dir, output)
-	if err = restructureModule(n.Dir, modPath, data.ModuleName, output); err != nil {
+	// 4. Copy the module to the same directory of the new project, and its
+	// proto files to proto/, rewriting its imports and their go_package. Its
+	// imports of the modules it uses now name their stand-ins.
+	fmt.Fprintf(w, "  copy   internal/modules/%s → %s\n", n.Dir, filepath.Join(output, "internal", "modules", n.Dir))
+	if err = restructureModule(n.Dir, modPath, data.ModuleName, output, standInDirs); err != nil {
 		return fmt.Errorf("failed to restructure module: %w", err)
 	}
-
-	// 5. Generate client scaffolds for each dependency, named after the
-	// dependency's package and the type its Service creates.
-	var clients []string
-	for _, dep := range deps {
-		depNames, err := readModule(dep)
-		if err != nil {
-			fmt.Printf("  warn   no client for %s: %v\n", dep, err)
-			continue
-		}
-		methods, err := serviceMethods(dep)
-		if err != nil {
-			fmt.Printf("  warn   could not extract methods for %s: %v\n", dep, err)
-		}
-		cd := clientData{
-			DepName:   depNames.Package,
-			DepPascal: depNames.Pascal,
-			Methods:   methods,
-		}
-		clients = append(clients, dep)
-
-		clientPath := filepath.Join(output, "internal", "clients", dep, "client.go")
-		fmt.Printf("  create internal/clients/%s/client.go\n", dep)
-
-		tmpl := clientHTTPTmpl
-		if transport == "grpc" {
-			tmpl = clientGRPCTmpl
-		}
-
-		if err = writeTemplate(clientPath, tmpl, cd); err != nil {
+	for _, proto := range protos {
+		path := filepath.Join("proto", proto.path)
+		fmt.Fprintf(w, "  copy   %s\n", path)
+		if err = writeFileExclusive(filepath.Join(output, path), proto.content, proto.mode); err != nil {
 			return err
 		}
 	}
 
-	// 6. Write scaffolded project files
-	scaffoldedFiles := []struct {
-		relPath string
-		tmpl    string
-	}{
-		{filepath.Join("cmd", "main.go"), decoupleCmdTmpl},
-		{"Dockerfile", decoupleDockerfileTmpl},
+	// 5. Write the stand-ins.
+	for _, reason := range skipped {
+		fmt.Fprintf(w, "  warn   %s\n", reason)
 	}
-
-	for _, f := range scaffoldedFiles {
-		fmt.Printf("  create %s\n", f.relPath)
-		if err = writeTemplate(filepath.Join(output, f.relPath), f.tmpl, data); err != nil {
-			return err
+	for _, s := range standIns {
+		for _, file := range s.files {
+			fmt.Fprintf(w, "  create %s\n", file.path)
+			if err := writeFileExclusive(filepath.Join(output, file.path), file.content, 0o644); err != nil {
+				return err
+			}
 		}
 	}
-	if err = writeDevelopmentFiles(output); err != nil {
+
+	// 6. Write the files a fw new project starts with: the same cmd/main.go,
+	// and a modules file that lists the module and its stand-ins.
+	mainPath := filepath.Join("cmd", "main.go")
+	fmt.Fprintf(w, "  create %s\n", mainPath)
+	if err = writeTemplate(filepath.Join(output, mainPath), projectMainTmpl, projectData{
+		ModulePath: data.ModuleName,
+		Router:     replacementRouter,
+		Transport:  transport,
+		Port:       port,
+	}); err != nil {
+		return err
+	}
+	modules, err := addToModulesFile([]byte(modulesFileContent), data.ModuleName+"/internal/modules/"+n.Dir, n.Package)
+	if err != nil {
+		return fmt.Errorf("list the module in %s: %w", modulesFile, err)
+	}
+	for _, s := range standIns {
+		modules, err = addToModulesFile(modules, data.ModuleName+"/internal/modules/"+s.Dir, s.Package)
+		if err != nil {
+			return fmt.Errorf("list the %s stand-in in %s: %w", s.Dir, modulesFile, err)
+		}
+	}
+	fmt.Fprintf(w, "  create %s\n", modulesFile)
+	if err = writeFileExclusive(filepath.Join(output, modulesFile), modules, 0o644); err != nil {
+		return err
+	}
+	if err = writeDevelopmentFiles(w, output); err != nil {
 		return err
 	}
 	if transport == "http" {
@@ -190,12 +209,12 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 	}
 
 	// Write go.mod (not a template — content is built dynamically)
-	fmt.Printf("  create go.mod\n")
+	fmt.Fprintf(w, "  create go.mod\n")
 	if err = writeGoMod(output, data.ModuleName, data.GoVersion); err != nil {
 		return err
 	}
 	if localFWPath != "" {
-		if err = addLocalReplacements(output, replacementRouter, localFWPath); err != nil {
+		if err = addLocalReplacements(w, output, replacementRouter, localFWPath); err != nil {
 			return err
 		}
 	} else {
@@ -203,44 +222,59 @@ func DecoupleModule(name, modPath, output, port, transport, router, localFWPath 
 		if transport == "http" {
 			pinned[1] = adapterModule(router)
 		}
-		if err = pinFWModules(os.Stdout, output, pinned...); err != nil {
+		if err = pinFWModules(w, output, pinned...); err != nil {
 			return err
 		}
+	}
+	if err = writeDockerFiles(w, output, data.ExposedPort); err != nil {
+		return err
 	}
 
 	imports, err := findSourceImports(filepath.Join(output, "internal"), modPath)
 	if err != nil {
 		return fmt.Errorf("inspect copied imports: %w", err)
 	}
+	missing, err := findMissingUses(filepath.Join(output, "internal", "modules", n.Dir), data.ModuleName, standIns)
+	if err != nil {
+		return fmt.Errorf("inspect what the module uses of its stand-ins: %w", err)
+	}
 
 	// 7. Print summary
-	fmt.Printf("\nModule %q scaffolded → %s\n\n", n.Kebab, output)
+	fmt.Fprintf(w, "\nModule %q scaffolded → %s\n\n", n.Kebab, output)
 	if len(imports) > 0 {
-		fmt.Println("  warn   copied Go files still import source-project packages:")
+		fmt.Fprintln(w, "  warn   copied Go files still import source-project packages:")
 		for _, imp := range imports {
-			fmt.Printf("         %s:%d: %s\n", imp.file, imp.line, imp.path)
+			fmt.Fprintf(w, "         %s:%d: %s\n", imp.file, imp.line, imp.path)
 		}
-		fmt.Println("         These imports were not migrated. Wire shared dependencies or remote clients explicitly.")
-		fmt.Println("         A replace directive does not bypass Go's internal-package visibility rules.")
-		fmt.Println()
+		fmt.Fprintln(w, "         These imports were not migrated. Wire shared dependencies or remote clients explicitly.")
+		fmt.Fprintln(w, "         A replace directive does not bypass Go's internal-package visibility rules.")
+		fmt.Fprintln(w)
 	}
-	fmt.Printf("Next steps:\n\n")
-	for i, dep := range clients {
-		fmt.Printf("  %d. Implement client stubs in %s/internal/clients/%s/client.go\n", i+1, output, dep)
+	if len(missing) > 0 {
+		fmt.Fprintln(w, "  warn   copied Go files use what the stand-ins don't declare:")
+		for _, use := range missing {
+			fmt.Fprintf(w, "         %s:%d: %s\n", use.file, use.line, use.name)
+		}
+		fmt.Fprintln(w, "         A stand-in copies only Service, the types it mentions and the exported errors.")
+		fmt.Fprintln(w)
 	}
-	base := len(clients) + 1
-	if len(clients) > 0 {
-		fmt.Printf("  %d. Update the copied service to use the generated interface\n", base)
-		fmt.Printf("     instead of the original service registry type\n")
-		base++
+	fmt.Fprintf(w, "Next steps:\n\n")
+	step := 1
+	for _, s := range standIns {
+		fmt.Fprintf(w, "  %d. Write the calls to the %s service in %s, and set %s to its address.\n", step, s.display, filepath.Join(output, s.clientFile()), s.envVar)
+		step++
 	}
 	if len(imports) > 0 {
-		fmt.Printf("  %d. Resolve the source-project imports listed above and wire application services.\n", base)
-		base++
+		fmt.Fprintf(w, "  %d. Resolve the source-project imports listed above and wire application services.\n", step)
+		step++
 	}
-	fmt.Printf("  %d. cd %s && go mod tidy && go build ./...\n\n", base, output)
-	fmt.Printf("  Run standalone:  fw dev\n")
-	fmt.Printf("  Build image:     docker build -t %s .\n\n", data.ModuleName)
+	if len(missing) > 0 {
+		fmt.Fprintf(w, "  %d. Add what the lines listed above use to the stand-ins, or change those lines.\n", step)
+		step++
+	}
+	fmt.Fprintf(w, "  %d. cd %s && go mod tidy && go build ./...\n\n", step, output)
+	fmt.Fprintf(w, "  Run standalone:  fw dev\n")
+	fmt.Fprintf(w, "  Build image:     docker build -t %s-service .\n\n", n.Kebab)
 
 	return nil
 }
@@ -285,39 +319,6 @@ func findSourceImports(dir, modPath string) ([]sourceImport, error) {
 		return nil
 	})
 	return imports, err
-}
-
-// serviceMethods returns the business methods of a module's service, from
-// every Go file of the module and of a service subdirectory, if it has one.
-func serviceMethods(dir string) ([]string, error) {
-	base := filepath.Join("internal", "modules", dir)
-	var methods []string
-	seen := map[string]bool{}
-	for _, path := range []string{base, filepath.Join(base, "service")} {
-		entries, err := os.ReadDir(path)
-		if errors.Is(err, os.ErrNotExist) && path != base {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" || strings.HasSuffix(entry.Name(), "_test.go") {
-				continue
-			}
-			found, err := extractMethods(filepath.Join(path, entry.Name()))
-			if err != nil {
-				return nil, err
-			}
-			for _, method := range found {
-				if !seen[method] {
-					seen[method] = true
-					methods = append(methods, method)
-				}
-			}
-		}
-	}
-	return methods, nil
 }
 
 func moduleSupportsTransport(name, transport, router string) (bool, error) {
@@ -477,8 +478,11 @@ func importAliases(file *ast.File) map[string]string {
 	return aliases
 }
 
-// detectDeps scans all .go files under internal/modules/<name>/ for imports
-// rooted at <modPath>/internal/modules. It supports flat and nested modules.
+// detectDeps returns the modules whose package a Go file of the module in
+// internal/modules/<name> imports, such as user for
+// <modPath>/internal/modules/user. An import of only a module's
+// subpackages, such as user/pb, doesn't make it one: that import stays an
+// import of the source project.
 func detectDeps(name, modPath string) ([]string, error) {
 	seen := map[string]bool{}
 	var deps []string
@@ -509,9 +513,8 @@ func detectDeps(name, modPath string) ([]string, error) {
 			if err := module.CheckImportPath(importPath); err != nil {
 				return fmt.Errorf("invalid import %q in %s: %w", importPath, path, err)
 			}
-			remainder := strings.TrimPrefix(importPath, importPrefix)
-			dep, _, _ := strings.Cut(remainder, "/")
-			if dep != name && !seen[dep] {
+			dep := strings.TrimPrefix(importPath, importPrefix)
+			if !strings.Contains(dep, "/") && dep != name && !seen[dep] {
 				seen[dep] = true
 				deps = append(deps, dep)
 			}
@@ -523,59 +526,26 @@ func detectDeps(name, modPath string) ([]string, error) {
 	return deps, err
 }
 
-// extractMethods returns exported business methods declared on a service type.
-func extractMethods(path string) ([]string, error) {
-	if info, err := os.Lstat(path); err != nil {
-		return nil, err
-	} else if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refuse to inspect non-regular Go file %s", path)
-	}
-	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	var methods []string
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Recv == nil || !fn.Name.IsExported() {
-			continue
-		}
-		if fn.Name.Name == "Name" || fn.Name.Name == "Health" || fn.Name.Name == "Close" {
-			continue
-		}
-		receiver := receiverName(fn.Recv.List[0].Type)
-		if receiver == "service" || strings.HasSuffix(receiver, "Service") {
-			methods = append(methods, fn.Name.Name)
-		}
-	}
-
-	return methods, nil
-}
-
-func receiverName(expr ast.Expr) string {
-	reference, ok := referenceType(expr)
-	if !ok {
-		return ""
-	}
-	return reference.name
-}
-
 // detectGoVersion reads the go version from the current project's go.mod.
 func detectGoVersion() (string, error) {
-	data, err := os.ReadFile("go.mod")
+	return readGoVersion("go.mod")
+}
+
+// readGoVersion reads the go directive of the go.mod file at path.
+func readGoVersion(path string) (string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read go.mod: %w", err)
+		return "", fmt.Errorf("read %s: %w", path, err)
 	}
-	file, err := modfile.Parse("go.mod", data, nil)
+	file, err := modfile.Parse(path, data, nil)
 	if err != nil {
-		return "", fmt.Errorf("parse go.mod: %w", err)
+		return "", fmt.Errorf("parse %s: %w", path, err)
 	}
 	if file.Go == nil {
-		return "", fmt.Errorf("go directive not found in go.mod")
+		return "", fmt.Errorf("go directive not found in %s", path)
 	}
 	if !version.IsValid("go" + file.Go.Version) {
-		return "", fmt.Errorf("invalid Go version %q in go.mod", file.Go.Version)
+		return "", fmt.Errorf("invalid Go version %q in %s", file.Go.Version, path)
 	}
 	return file.Go.Version, nil
 }
@@ -587,12 +557,25 @@ func writeGoMod(output, moduleName, goVersion string) error {
 	return writeFileExclusive(path, []byte(content), 0o644)
 }
 
-// restructureModule copies a module into the standalone service's internal
-// package and rewrites imports rooted at the original module path.
-func restructureModule(name, modPath, moduleName, output string) error {
+// restructureModule copies a module to the same directory of the standalone
+// service, internal/modules/<name>. It moves the imports of the module's own
+// packages to the new module path, and the import of each module in
+// standIns to that module's stand-in there. Imports of those modules'
+// subpackages stay as they are.
+func restructureModule(name, modPath, moduleName, output string, standIns []string) error {
 	srcBase := filepath.Join("internal", "modules", name)
-	oldImportRoot := modPath + "/internal/modules/" + name
-	newImportRoot := moduleName + "/internal"
+	ownRoot := modPath + "/internal/modules/" + name
+	rewrite := func(importPath string) (string, bool) {
+		if importPath == ownRoot || strings.HasPrefix(importPath, ownRoot+"/") {
+			return moduleName + strings.TrimPrefix(importPath, modPath), true
+		}
+		for _, dep := range standIns {
+			if importPath == modPath+"/internal/modules/"+dep {
+				return moduleName + "/internal/modules/" + dep, true
+			}
+		}
+		return "", false
+	}
 
 	return filepath.Walk(srcBase, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -610,7 +593,7 @@ func restructureModule(name, modPath, moduleName, output string) error {
 			return err
 		}
 
-		dst := filepath.Join(output, "internal", rel)
+		dst := filepath.Join(output, "internal", "modules", name, rel)
 
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -618,7 +601,7 @@ func restructureModule(name, modPath, moduleName, output string) error {
 		}
 
 		if strings.HasSuffix(path, ".go") {
-			content, err = rewriteModuleImports(path, content, oldImportRoot, newImportRoot)
+			content, err = rewriteModuleImports(path, content, rewrite)
 			if err != nil {
 				return err
 			}
@@ -627,7 +610,9 @@ func restructureModule(name, modPath, moduleName, output string) error {
 	})
 }
 
-func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) ([]byte, error) {
+// rewriteModuleImports moves each import of a Go file for which rewrite
+// returns a new path.
+func rewriteModuleImports(path string, content []byte, rewrite func(importPath string) (string, bool)) ([]byte, error) {
 	fileSet := token.NewFileSet()
 	file, err := parser.ParseFile(fileSet, path, content, parser.ParseComments)
 	if err != nil {
@@ -640,10 +625,11 @@ func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) 
 		if err != nil {
 			return nil, fmt.Errorf("parse import in %s: %w", path, err)
 		}
-		if importPath != oldRoot && !strings.HasPrefix(importPath, oldRoot+"/") {
+		newPath, ok := rewrite(importPath)
+		if !ok {
 			continue
 		}
-		spec.Path.Value = strconv.Quote(newRoot + strings.TrimPrefix(importPath, oldRoot))
+		spec.Path.Value = strconv.Quote(newPath)
 		changed = true
 	}
 	if !changed {
@@ -657,179 +643,64 @@ func rewriteModuleImports(path string, content []byte, oldRoot, newRoot string) 
 	return rewritten.Bytes(), nil
 }
 
-// --- Templates ---
-
-var decoupleCmdTmpl = `package main
-
-import (
-	"context"
-	"log"
-	"os"
-	"os/signal"
-	"syscall"
-
-	"github.com/charlesonunze/fw"
-	{{- if eq .Transport "http" }}
-	fwhttp "github.com/charlesonunze/fw/transport/http"
-	{{- if eq .Router "chi" }}
-	fwrouter "github.com/charlesonunze/fw/adapters/chi"
-	"github.com/go-chi/chi/v5"
-	{{- else }}
-	fwrouter "github.com/charlesonunze/fw/adapters/gin"
-	"github.com/gin-gonic/gin"
-	{{- end }}
-	{{- else }}
-	fwgrpc "github.com/charlesonunze/fw/transport/grpc"
-	{{- end }}
-	{{ .Package }} "{{ .ModuleName }}/internal"
-)
-
-func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
-	{{- if eq .Transport "http" }}
-	{{- if eq .Router "chi" }}
-	router := chi.NewRouter()
-	{{- else }}
-	// Gin starts in debug mode, which prints a warning and every route.
-	// Set GIN_MODE=debug to get that back.
-	if os.Getenv(gin.EnvGinMode) == "" {
-		gin.SetMode(gin.ReleaseMode)
-	}
-	router := gin.New()
-	{{- end }}
-	httpTransport := fwhttp.New(fwrouter.NewAdapter(router), fwhttp.Config{
-		Addr: "{{ .Port }}",
-	})
-	app := fw.New(fw.Config{
-		Transports: []fw.Transport{httpTransport},
-	})
-	{{- else }}
-	grpcTransport := fwgrpc.New(fwgrpc.Config{Addr: "{{ .Port }}"})
-	app := fw.New(fw.Config{
-		Transports: []fw.Transport{grpcTransport},
-	})
-	{{- end }}
-	module := {{ .Package }}.New()
-	{{- if eq .Transport "http" }}
-	var _ fwrouter.Module = module
-	{{- else }}
-	var _ fwgrpc.Module = module
-	{{- end }}
-
-	if err := app.RegisterModules(module); err != nil {
-		log.Fatal(err)
-	}
-
-	if err := app.Start(ctx); err != nil {
-		log.Fatal(err)
-	}
-}
-`
-
-var decoupleDockerfileTmpl = `# syntax=docker/dockerfile:1
-
-FROM golang:{{ .GoVersion }}-alpine AS builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/{{ .Kebab }} ./cmd/
-
-FROM alpine:3.20
-WORKDIR /app
-COPY --from=builder /bin/{{ .Kebab }} /bin/{{ .Kebab }}
-EXPOSE {{ .ExposedPort }}
-ENTRYPOINT ["/bin/{{ .Kebab }}"]
-`
-
-var clientHTTPTmpl = `package {{ .DepName }}
-
-import (
-	{{- if .Methods }}
-	"context"
-	{{- end }}
-	"net/http"
-)
-
-// {{ .DepPascal }}Service is the interface for calling the {{ .DepName }} service remotely.
-// The methods below were detected as dependencies of the decoupled module.
-type {{ .DepPascal }}Service interface {
-{{- range .Methods }}
-	{{ . }}(ctx context.Context) error // TODO: update signature to match your needs
-{{- end }}
+// moduleProto is one of the decoupled module's proto files, with its
+// go_package moved to the new module path.
+type moduleProto struct {
+	path    string // relative to proto/
+	content []byte
+	mode    os.FileMode
 }
 
-// HTTPClient implements {{ .DepPascal }}Service over HTTP.
-type HTTPClient struct {
-	BaseURL string
-	client  *http.Client
-}
-
-// New creates a new HTTPClient targeting the given base URL.
-// Example: New("http://user-service:8080")
-func New(baseURL string) *HTTPClient {
-	return &HTTPClient{BaseURL: baseURL, client: &http.Client{}}
-}
-{{ range .Methods }}
-// {{ . }} TODO: implement HTTP call to the {{ $.DepName }} service.
-func (c *HTTPClient) {{ . }}(ctx context.Context) error {
-	panic("not implemented: HTTPClient.{{ . }}")
-}
-{{ end }}`
-
-var clientGRPCTmpl = `package {{ .DepName }}
-
-import (
-	{{- if .Methods }}
-	"context"
-	{{- end }}
-	"errors"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-)
-
-// {{ .DepPascal }}Service is the interface for calling the {{ .DepName }} service remotely.
-// The methods below were detected as dependencies of the decoupled module.
-type {{ .DepPascal }}Service interface {
-{{- range .Methods }}
-	{{ . }}(ctx context.Context) error // TODO: update signature to match your proto definition
-{{- end }}
-}
-
-// GRPCClient implements {{ .DepPascal }}Service over gRPC.
-type GRPCClient struct {
-	conn *grpc.ClientConn
-}
-
-// New creates a GRPCClient connected with caller-provided transport credentials.
-// GRPCClient owns the connection; callers must call Close when finished.
-func New(addr string, transportCredentials credentials.TransportCredentials, options ...grpc.DialOption) (*GRPCClient, error) {
-	if transportCredentials == nil {
-		return nil, errors.New("gRPC transport credentials are required")
-	}
-	dialOptions := make([]grpc.DialOption, 0, len(options)+1)
-	dialOptions = append(dialOptions, grpc.WithTransportCredentials(transportCredentials))
-	dialOptions = append(dialOptions, options...)
-	conn, err := grpc.NewClient(addr, dialOptions...)
-	if err != nil {
+// moduleProtos returns the proto files under proto/ whose go_package is in
+// the module at internal/modules/<dir>, or in one of its packages, so that
+// fw generate proto can regenerate the module's code in the new project. A
+// project without proto/ has none.
+func moduleProtos(dir, modPath, newModPath string) ([]moduleProto, error) {
+	if err := validateLocalDirectoryPath("proto"); err != nil {
 		return nil, err
 	}
-	return &GRPCClient{conn: conn}, nil
-}
-
-// Close releases the client connection.
-func (c *GRPCClient) Close() error {
-	if c == nil || c.conn == nil {
+	oldRoot := modPath + "/internal/modules/" + dir
+	newRoot := newModPath + "/internal/modules/" + dir
+	var protos []moduleProto
+	err := filepath.WalkDir("proto", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || filepath.Ext(path) != ".proto" {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("refuse to copy non-regular proto file %s", path)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		match := goPackagePattern.FindSubmatchIndex(content)
+		if match == nil {
+			return nil
+		}
+		importPath := string(content[match[2]:match[3]])
+		if importPath != oldRoot && !strings.HasPrefix(importPath, oldRoot+"/") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel("proto", path)
+		if err != nil {
+			return err
+		}
+		protos = append(protos, moduleProto{
+			path:    relative,
+			content: slices.Concat(content[:match[2]], []byte(newRoot+strings.TrimPrefix(importPath, oldRoot)), content[match[3]:]),
+			mode:    info.Mode().Perm(),
+		})
 		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
 	}
-	return c.conn.Close()
+	return protos, err
 }
-{{ range .Methods }}
-// {{ . }} TODO: implement gRPC call to the {{ $.DepName }} service.
-func (c *GRPCClient) {{ . }}(ctx context.Context) error {
-	panic("not implemented: GRPCClient.{{ . }}")
-}
-{{ end }}`

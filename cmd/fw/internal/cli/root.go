@@ -16,7 +16,23 @@ func newRootCommand() *cobra.Command {
 	}
 	cmd.SetVersionTemplate("fw {{ .Version }}\n")
 	cmd.AddCommand(newProjectCommand(), newGenerateCommand(), newDecoupleCommand(), newDevCommand(), newVersionCommand())
+	silenceUsageAtRun(cmd)
 	return cmd
+}
+
+// silenceUsageAtRun makes cmd and its subcommands print their usage only
+// for errors in their flags and arguments. Cobra reports those before RunE
+// runs, so RunE silences the usage for the errors it returns.
+func silenceUsageAtRun(cmd *cobra.Command) {
+	if run := cmd.RunE; run != nil {
+		cmd.RunE = func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true
+			return run(cmd, args)
+		}
+	}
+	for _, child := range cmd.Commands() {
+		silenceUsageAtRun(child)
+	}
 }
 
 func newVersionCommand() *cobra.Command {

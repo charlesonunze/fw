@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -122,18 +123,16 @@ import (
 			writeFixture(t, "internal/modules/order/pb/types.go", "package pb\n")
 			writeFixture(t, "internal/database/schema.go", "package database\n")
 
-			var generateErr error
-			output := captureStdout(t, func() {
-				generateErr = DecoupleModule("order", "example.com/app", "output", ":8081", tt.transport, tt.router, "")
-			})
-			if generateErr != nil {
-				t.Fatal(generateErr)
+			var buffer bytes.Buffer
+			if err := DecoupleModule(&buffer, "order", "example.com/app", DecoupleConfig{ModulePath: "example.com/order-service", Output: "output", Port: ":8081", Transport: tt.transport, Router: tt.router}); err != nil {
+				t.Fatal(err)
 			}
+			output := buffer.String()
 			for _, want := range []string{
 				"copied Go files still import source-project packages:",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":4: example.com/app/internal/database",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":5: example.com/app/internal/modules/user",
-				filepath.FromSlash("output/internal/order_dependencies.go") + ":6: example.com/app/internal/services/postgres",
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":4: example.com/app/internal/database",
+				// The rewritten imports sort after the ones left.
+				filepath.FromSlash("output/internal/modules/order/order_dependencies.go") + ":5: example.com/app/internal/services/postgres",
 				"These imports were not migrated.",
 				"A replace directive does not bypass Go's internal-package visibility rules.",
 				"Resolve the source-project imports listed above",
@@ -142,21 +141,23 @@ import (
 					t.Errorf("output missing %q:\n%s", want, output)
 				}
 			}
-			if strings.Contains(output, "example.com/app/internal/modules/order/pb") {
-				t.Errorf("reported a rewritten import:\n%s", output)
+			for _, rewritten := range []string{"example.com/app/internal/modules/order/pb", "example.com/app/internal/modules/user\n"} {
+				if strings.Contains(output, rewritten) {
+					t.Errorf("reported %s, which was rewritten:\n%s", strings.TrimSpace(rewritten), output)
+				}
 			}
 			original, err := os.ReadFile("internal/modules/order/order_dependencies.go")
 			if err != nil || string(original) != source {
 				t.Fatalf("source changed: %q, %v", original, err)
 			}
-			copied, err := os.ReadFile("output/internal/order_dependencies.go")
+			copied, err := os.ReadFile("output/internal/modules/order/order_dependencies.go")
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, want := range []string{
-				"order-service/internal/pb",
+				"example.com/order-service/internal/modules/order/pb",
 				"example.com/app/internal/database",
-				"example.com/app/internal/modules/user",
+				"example.com/order-service/internal/modules/user",
 				"example.com/app/internal/services/postgres",
 			} {
 				if !strings.Contains(string(copied), want) {
@@ -177,13 +178,11 @@ func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDecoupleAssetFixture(t)
-	var generateErr error
-	output := captureStdout(t, func() {
-		generateErr = DecoupleModule("user", "example.com/app", "output", ":8081", "http", routerChi, "")
-	})
-	if generateErr != nil {
-		t.Fatal(generateErr)
+	var buffer bytes.Buffer
+	if err := DecoupleModule(&buffer, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
+		t.Fatal(err)
 	}
+	output := buffer.String()
 	if strings.Contains(output, "warn") || strings.Contains(output, "source-project imports") {
 		t.Fatalf("unexpected diagnostic for self-contained module:\n%s", output)
 	}

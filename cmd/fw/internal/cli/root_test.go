@@ -57,8 +57,8 @@ func TestCommandFlagsAreIndependent(t *testing.T) {
 		{
 			name:     "decouple",
 			path:     []string{"decouple"},
-			flags:    []string{"--output", "standalone", "--port", ":9090", "--transport", "grpc", "--router", "gin", "--local", "../fw"},
-			defaults: map[string]string{"output": "", "port": ":8081", "transport": "http", "router": "", "local": ""},
+			flags:    []string{"--module", "example.com/first", "--output", "standalone", "--port", ":9090", "--transport", "grpc", "--router", "gin", "--local", "../fw"},
+			defaults: map[string]string{"module": "", "output": "", "port": ":8081", "transport": "http", "router": "", "local": ""},
 		},
 	}
 	for _, tt := range tests {
@@ -181,8 +181,8 @@ func TestDecoupleDefaultsAfterCustomFlags(t *testing.T) {
 	writeCLIFile(t, ".fw.json", `{"router":"chi"}`)
 	for _, args := range [][]string{
 		{"generate", "module", "user"},
-		{"decouple", "user", "--output", "custom", "--port", ":9090", "--router", "chi"},
-		{"decouple", "user"},
+		{"decouple", "user", "--module", "example.com/custom", "--output", "custom", "--port", ":9090", "--router", "chi"},
+		{"decouple", "user", "--module", "example.com/user-service"},
 	} {
 		if err := executeCLI(t, args...); err != nil {
 			t.Fatalf("Execute(%v) = %v", args, err)
@@ -250,5 +250,60 @@ func writeCLIFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDecouplePromptsForTheModulePath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeCLIFile(t, "go.mod", "module example.com/acme/app\n\ngo 1.26.9\n")
+	writeCLIFile(t, ".fw.json", `{"router":"chi"}`)
+	if err := executeCLI(t, "generate", "module", "user"); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newRootCommand()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(io.Discard)
+	// The answer may end the input without a newline.
+	cmd.SetIn(strings.NewReader("  example.com/acme/users"))
+	cmd.SetArgs([]string{"decouple", "user"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute() = %v", err)
+	}
+	if want := "Go module path for the user service (e.g. example.com/acme/user-service): "; !strings.Contains(output.String(), want) {
+		t.Errorf("output = %q, want the prompt %q", output.String(), want)
+	}
+	goMod, err := os.ReadFile(filepath.Join("microservices", "user", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(goMod), "module example.com/acme/users\n") {
+		t.Errorf("go.mod = %q, want the module path from the prompt", goMod)
+	}
+}
+
+func TestUsageIsPrintedOnlyForUsageErrors(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tt := range []struct {
+		args  []string
+		usage bool
+	}{
+		{[]string{"dev"}, false},                                // no go.mod
+		{[]string{"decouple", "user", "--port", "8081"}, false}, // a flag's value, checked when it runs
+		{[]string{"dev", "--bogus"}, true},
+		{[]string{"generate", "module"}, true},
+		{[]string{"generate", "transport", "user"}, true}, // without the required --transport
+	} {
+		cmd := newRootCommand()
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs(tt.args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("fw %s succeeded", strings.Join(tt.args, " "))
+		}
+		if got := strings.Contains(output.String(), "Usage:"); got != tt.usage {
+			t.Errorf("fw %s printed its usage = %v, want %v:\n%s", strings.Join(tt.args, " "), got, tt.usage, output.String())
+		}
 	}
 }
