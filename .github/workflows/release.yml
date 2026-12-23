@@ -2,109 +2,95 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
-      - 'adapters/chi/v*.*.*'
-      - 'adapters/gin/v*.*.*'
-      - 'transport/grpc/v*.*.*'
-      - 'cmd/fw/v*.*.*'
+    # scripts/release.sh tags every module with one version. This is the root
+    # module's tag, which is pushed last.
+    tags: ['v*.*.*']
 
 permissions:
   contents: read
 
-jobs:
-  configure:
-    name: Configure Release
-    runs-on: ubuntu-latest
-    outputs:
-      directory: ${{ steps.release.outputs.directory }}
-      github_release: ${{ steps.release.outputs.github_release }}
-    steps:
-      - name: Resolve module from tag
-        id: release
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          # A release tags every module with one version. Only the root
-          # tag creates the GitHub release, whose notes cover them all.
-          version='v[0-9]+\.[0-9]+\.[0-9]+'
-          module_tag="^(adapters/chi|adapters/gin|transport/grpc|cmd/fw)/${version}$"
-          if [[ "$TAG" =~ ^${version}$ ]]; then
-            echo "directory=." >> "$GITHUB_OUTPUT"
-            echo "github_release=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG" =~ $module_tag ]]; then
-            echo "directory=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-            echo "github_release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Unsupported release tag: $TAG" >&2
-            exit 1
-          fi
+env:
+  TAG: ${{ github.ref_name }}
 
-  test:
-    name: Test Release
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # CI builds these modules against the checkout's fw. Users get the released
+  # fw that they require.
+  modules:
+    name: Released fw in ${{ matrix.directory }}
     runs-on: ubuntu-latest
-    needs: configure
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: [adapters/chi, adapters/gin, transport/grpc]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: ${{ needs.configure.outputs.directory }}/go.mod
-          # The root module has no requirements, so it has no go.sum.
-          cache: ${{ needs.configure.outputs.directory != '.' }}
-          cache-dependency-path: ${{ needs.configure.outputs.directory }}/go.sum
+          go-version-file: ${{ matrix.directory }}/go.mod
+          cache: false
 
-      - name: Vet, build, and test
-        env:
-          MODULE_DIRECTORY: ${{ needs.configure.outputs.directory }}
+      - name: Test with the released fw
+        working-directory: ${{ matrix.directory }}
         run: |
-          cd "$MODULE_DIRECTORY"
-          # A module that builds against the local fw is tested against the
-          # fw release it requires instead.
-          if grep -q '^replace github.com/charlesonunze/fw =>' go.mod; then
-            release_directory=$(mktemp -d)
-            cp -R . "$release_directory"
-            cd "$release_directory"
-            go mod edit -dropreplace=github.com/charlesonunze/fw
-            go mod download github.com/charlesonunze/fw
-          fi
-
-          go mod download
+          fw=$(cd ../.. && go list -m)
+          go mod edit -dropreplace="$fw"
+          go mod download "$fw"
           go vet ./...
-          go build ./...
-          go test -race -count=1 ./...
+          go test -race ./...
 
-      - name: Build and smoke-test CLI
-        if: needs.configure.outputs.directory == 'cmd/fw'
-        working-directory: cmd/fw
-        env:
-          TAG: ${{ github.ref_name }}
+  cli:
+    name: Released CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: cmd/fw/go.mod
+          cache: false
+
+      - name: Install protoc
         run: |
-          go build -o "$RUNNER_TEMP/fw" .
-          "$RUNNER_TEMP/fw" --help
-          # A build at the tag must report the tag's version, which the CLI
-          # pins in the projects it generates.
-          want="fw ${TAG##*/}"
-          got=$("$RUNNER_TEMP/fw" version)
-          if [[ "$got" != "$want" ]]; then
-            echo "fw version printed '$got', want '$want'" >&2
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install the CLI
+        run: |
+          cli=$(cd cmd/fw && go list -m)
+          go install "$cli@$TAG"
+          fw version
+          test "$(fw version)" = "fw $TAG"
+
+      - name: Create a project and test it
+        run: |
+          cd "$RUNNER_TEMP"
+          fw new shop --module example.com/shop
+          cd shop
+          fw generate module user
+          fw generate module chat --transport grpc
+          go mod tidy
+          go vet ./...
+          go test -race ./...
 
   release:
     name: Create GitHub Release
-    if: needs.configure.outputs.github_release == 'true'
     runs-on: ubuntu-latest
-    needs: [configure, test]
+    needs: [ci, modules, cli]
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          name: fw ${{ github.ref_name }}
-          generate_release_notes: true
-          make_latest: true
+      - name: Publish the version's changelog section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A release candidate has a hyphen, as in v1.0.0-rc.1.
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          scripts/release-notes.sh "$TAG" > notes.md
+          gh release create "$TAG" --verify-tag --title "fw $TAG" --notes-file notes.md --prerelease="$PRERELEASE"
