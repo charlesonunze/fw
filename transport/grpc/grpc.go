@@ -1,3 +1,8 @@
+// Package fwgrpc serves the modules of an fw application over gRPC.
+//
+// A [Transport] owns one gRPC server. It registers the services of every module
+// that is a [Module], and leaves other modules alone. It also serves gRPC's
+// standard health service, which reports whether the application is ready.
 package fwgrpc
 
 import (
