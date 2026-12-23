@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math/rand/v2"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -136,14 +135,14 @@ func TestOrderApplicationServices(t *testing.T) {
 			want: []string{"redis", "postgres", "rabbitmq", "reminders"},
 		},
 		{
-			name: "newly eligible service precedes later waiting services",
+			name: "only the dependency changes places",
 			register: func(t *testing.T, app *App) {
 				registerGraphService(t, app, &graphService{name: "river"}, DependsOn[graphDatabase]())
 				registerGraphService(t, app, &graphService{name: "metrics"})
 				registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
 				registerGraphService(t, app, &graphService{name: "audit"})
 			},
-			want: []string{"metrics", "postgres", "river", "audit"},
+			want: []string{"postgres", "river", "metrics", "audit"},
 		},
 		{
 			name: "transitive dependencies are ordered",
@@ -225,8 +224,8 @@ func TestOrderApplicationServicesRandomDAGs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("graph %d: orderApplicationServices() error = %v", iteration, err)
 		}
-		if got := serviceNames(got); !slices.Equal(got, fixture.want) {
-			t.Fatalf("graph %d: order = %v, want %v", iteration, got, fixture.want)
+		if err := fixture.checkOrder(got); err != nil {
+			t.Fatalf("graph %d: %v", iteration, err)
 		}
 	}
 }

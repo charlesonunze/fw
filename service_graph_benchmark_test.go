@@ -41,7 +41,7 @@ func BenchmarkServiceOrdering(b *testing.B) {
 							}
 						}
 					case "wide_refill":
-						// Earlier chain nodes keep becoming eligible while independent services wait.
+						// A chain registered in reverse, then independent services.
 						if i < n/2 {
 							registration[i] = n/2 - 1 - i
 							if i > 0 {
@@ -65,22 +65,30 @@ func BenchmarkServiceOrdering(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				if got := serviceNames(got); !slices.Equal(got, fixture.want) {
-					b.Fatalf("order = %v, want %v", got, fixture.want)
+				if err := fixture.checkOrder(got); err != nil {
+					b.Fatal(err)
 				}
 			})
 		}
 	}
 }
 
+// serviceOrderingFixture is a graph of services. Service i depends on those in
+// edges[i], which all have a lower number, and registration lists the services
+// in the order they were registered in.
 type serviceOrderingFixture struct {
-	services []applicationService
-	registry *ServiceRegistry
-	want     []string
+	services     []applicationService
+	registry     *ServiceRegistry
+	edges        [][]int
+	registration []int
 }
 
 func newServiceOrderingFixture(edges [][]int, registration []int) serviceOrderingFixture {
-	fixture := serviceOrderingFixture{registry: NewServiceRegistry()}
+	fixture := serviceOrderingFixture{
+		registry:     NewServiceRegistry(),
+		edges:        edges,
+		registration: registration,
+	}
 	services := make([]applicationService, len(edges))
 	keys := make([]reflect.Type, len(edges))
 	for i := range edges {
@@ -97,22 +105,41 @@ func newServiceOrderingFixture(edges [][]int, registration []int) serviceOrderin
 	for _, i := range registration {
 		fixture.services = append(fixture.services, services[i])
 	}
+	return fixture
+}
 
-	// Independent oracle: repeatedly scan registration order for the first eligible service.
-	done := make([]bool, len(edges))
-	for len(fixture.want) < len(services) {
-		found := false
-		for _, i := range registration {
-			if done[i] || slices.ContainsFunc(edges[i], func(dependency int) bool { return !done[dependency] }) {
-				continue
+// checkOrder returns an error unless dependencies come first, and services
+// change places only when one that needs them was registered earlier.
+func (f serviceOrderingFixture) checkOrder(got []applicationService) error {
+	names := serviceNames(got)
+	position := make([]int, len(f.edges))
+	for i := range f.edges {
+		position[i] = slices.Index(names, fmt.Sprintf("service-%04d", i))
+	}
+	if len(got) != len(f.edges) || slices.Contains(position, -1) {
+		return fmt.Errorf("order = %v, want each of the %d services once", names, len(f.edges))
+	}
+
+	// needed[i] is when service i, or the first service that needs it, was
+	// registered. Each service takes the place of that one.
+	needed := make([]int, len(f.edges))
+	for index, i := range f.registration {
+		needed[i] = index
+	}
+	for i, dependencies := range slices.Backward(f.edges) {
+		for _, dependency := range dependencies {
+			if position[dependency] > position[i] {
+				return fmt.Errorf("order = %v, but %d depends on %d", names, i, dependency)
 			}
-			fixture.want = append(fixture.want, services[i].Name())
-			done[i], found = true, true
-			break
-		}
-		if !found {
-			panic("cyclic service ordering fixture")
+			needed[dependency] = min(needed[dependency], needed[i])
 		}
 	}
-	return fixture
+	byPosition := make([]int, len(f.edges))
+	for i := range f.edges {
+		byPosition[position[i]] = needed[i]
+	}
+	if !slices.IsSorted(byPosition) {
+		return fmt.Errorf("order = %v, which moves a service that nothing before it needs", names)
+	}
+	return nil
 }

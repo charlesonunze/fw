@@ -576,57 +576,96 @@ func TestHealthResultIsReusedBriefly(t *testing.T) {
 	})
 }
 
-func TestReadinessDropsAtShutdownDespiteCache(t *testing.T) {
+func TestReadinessFollowsAppState(t *testing.T) {
 	app := New(Config{Logger: slog.New(&healthTestLogger{})})
 	app.RegisterModules(&healthTestModule{})
-	markRunning(app)
-	if report := app.evaluateHealth(t.Context()); !report.Healthy {
-		t.Fatalf("health report = %+v, want healthy", report)
-	}
-	app.transition(appStateStopping)
-	if report := app.evaluateHealth(t.Context()); report.Healthy || !report.Modules["health"] {
-		t.Fatalf("health report after readiness dropped = %+v, want unready with the cached module result", report)
+	for _, state := range []appState{
+		appStateNew, appStateStarting, appStateRunning, appStateStopping, appStateClosed, appStateAborted,
+	} {
+		app.transition(state)
+		// The module's result comes from the cache after the first time.
+		report := app.evaluateHealth(t.Context())
+		if ready := state == appStateRunning; report.Healthy != ready || !report.Modules["health"] {
+			t.Errorf("health report of an app that is %s = %+v, want ready = %t", state, report, ready)
+		}
 	}
 }
 
-// A check that ignored its context used to leave one blocked goroutine per
-// probe (audit probe B).
 func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		options []RegistrationOption
+	}{
+		{name: "required"},
+		{name: "optional", options: []RegistrationOption{OptionalReadiness()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				release := make(chan struct{})
+				// Released last, and also when an assertion fails, so the bubble
+				// can exit and the failure is reported.
+				defer close(release)
+				logger := &healthTestLogger{}
+				app := New(Config{Logger: slog.New(logger)})
+				app.health.cacheTTL = 0
+				service := &healthTestService{check: func(context.Context) error {
+					calls.Add(1)
+					<-release // ignores cancellation
+					return nil
+				}}
+				if err := app.RegisterService(service, test.options...); err != nil {
+					t.Fatal(err)
+				}
+
+				markRunning(app)
+				before := healthGoroutines()
+				for range 50 {
+					if report := app.evaluateHealth(t.Context()); report.Services[service.Name()] {
+						t.Fatalf("stuck check report = %+v, want an unhealthy service", report)
+					}
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("stuck check started %d times, want 1", got)
+				}
+				synctest.Wait() // let each evaluation's collector exit
+				if left := healthGoroutines() - before; left > 1 {
+					t.Fatalf("health goroutines left behind by 50 probes = %d, want at most 1", left)
+				}
+				entries := logger.snapshot()
+				if len(entries) != 1 {
+					t.Fatalf("log entries = %+v, want one transition", entries)
+				}
+				assertHealthLog(t, entries, 0, "warn", "service became unhealthy", context.DeadlineExceeded.Error())
+			})
+		})
+	}
+}
+
+func TestHealthResultAfterDeadlineIsIgnored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int64
-		release := make(chan struct{})
-		// Released last, and also when an assertion fails, so the bubble
-		// can exit and the failure is reported.
-		defer close(release)
 		logger := &healthTestLogger{}
 		app := New(Config{Logger: slog.New(logger)})
-		app.health.cacheTTL = 0
-		service := &healthTestService{check: func(context.Context) error {
-			calls.Add(1)
-			<-release // ignores cancellation
+		app.RegisterModules(&healthTestModule{check: func(context.Context) error {
+			time.Sleep(4 * time.Second)
 			return nil
+		}})
+		service := &healthTestService{check: func(context.Context) error {
+			time.Sleep(2 * time.Second) // ignores its deadline of one second
+			return errors.New("too late")
 		}}
-		if err := app.RegisterService(service); err != nil {
+		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 			t.Fatal(err)
 		}
-
 		markRunning(app)
-		before := healthGoroutines()
-		for range 50 {
-			if report := app.evaluateHealth(t.Context()); report.Healthy {
-				t.Fatalf("stuck check report = %+v, want unhealthy", report)
-			}
+
+		if report := app.evaluateHealth(t.Context()); !report.Healthy || !report.Degraded {
+			t.Fatalf("health report = %+v, want ready and degraded", report)
 		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("stuck check started %d times, want 1", got)
-		}
-		synctest.Wait() // let each evaluation's collector exit
-		if left := healthGoroutines() - before; left > 1 {
-			t.Fatalf("health goroutines left behind by 50 probes = %d, want at most 1", left)
-		}
+		drainHealth(t, app)
 		entries := logger.snapshot()
 		if len(entries) != 1 {
-			t.Fatalf("log entries = %+v, want one transition", entries)
+			t.Fatalf("log entries = %+v, want one", entries)
 		}
 		assertHealthLog(t, entries, 0, "warn", "service became unhealthy", context.DeadlineExceeded.Error())
 	})
