@@ -61,6 +61,10 @@ jobs:
         working-directory: ${{ matrix.directory }}
         run: go vet ./...
 
+      - name: Staticcheck
+        working-directory: ${{ matrix.directory }}
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
       - name: Build
         working-directory: ${{ matrix.directory }}
         run: go build ./...
@@ -85,4 +89,4 @@ jobs:
 
       - name: Vulnerability scan
         working-directory: ${{ matrix.directory }}
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
