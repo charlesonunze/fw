@@ -6,6 +6,7 @@
 package fwgrpc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -52,23 +53,13 @@ type Transport struct {
 
 	mu       sync.Mutex
 	logger   *slog.Logger
-	listener net.Listener
-	address  addressSnapshot
+	listener net.Listener // nil until Prepare succeeds
 	server   *grpc.Server
-	prepared bool
 	running  bool
 	stopping atomic.Bool
 	stopOnce sync.Once
 	stopErr  error
 }
-
-type addressSnapshot struct {
-	network string
-	value   string
-}
-
-func (a addressSnapshot) Network() string { return a.network }
-func (a addressSnapshot) String() string  { return a.value }
 
 // New creates a gRPC transport from config. Network resources are acquired by
 // Prepare when the application starts.
@@ -78,21 +69,18 @@ func New(config Config) *Transport {
 
 // Name returns the transport's operational name.
 func (t *Transport) Name() string {
-	if t.config.Name != "" {
-		return t.config.Name
-	}
-	return defaultName
+	return cmp.Or(t.config.Name, defaultName)
 }
 
-// Addr returns an immutable snapshot of the bound network address after a
-// successful Prepare. It returns nil before the transport is prepared.
+// Addr returns the address that the transport listens on, a *net.TCPAddr. It
+// returns nil before Prepare has succeeded. Don't modify the address.
 func (t *Transport) Addr() net.Addr {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.address.value == "" {
+	if t.listener == nil {
 		return nil
 	}
-	return t.address
+	return t.listener.Addr()
 }
 
 // Prepare registers module services and application health, then binds the
@@ -107,28 +95,23 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	if deps.Logger == nil {
 		return errors.New("grpc transport requires a logger")
 	}
-
 	if t.config.Server != nil && len(t.config.ServerOptions) > 0 {
 		return errors.New("grpc transport accepts Server or ServerOptions, not both")
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.prepared {
+	if t.listener != nil {
 		return errors.New("grpc transport is already prepared")
 	}
 
-	addr := t.config.Addr
-	if addr == "" {
-		addr = defaultAddr
-	}
+	addr := cmp.Or(t.config.Addr, defaultAddr)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on grpc addr %q: %w", addr, err)
 	}
-	listenerOwned := true
 	defer func() {
-		if listenerOwned {
+		if t.listener == nil {
 			_ = listener.Close()
 		}
 	}()
@@ -145,29 +128,21 @@ func (t *Transport) Prepare(ctx context.Context, deps fw.TransportDeps) error {
 	}
 	registerHealth(server, deps.Health)
 
-	t.config.Addr = addr
 	t.logger = deps.Logger
-	t.listener = listener
-	listenerAddress := listener.Addr()
-	t.address = addressSnapshot{network: listenerAddress.Network(), value: listenerAddress.String()}
 	t.server = server
-	t.prepared = true
-	listenerOwned = false
+	t.listener = listener
 	return nil
 }
 
 // Run serves gRPC until Stop is called or the server fails.
 func (t *Transport) Run(context.Context) error {
 	t.mu.Lock()
-	if !t.prepared {
-		t.mu.Unlock()
+	server, listener, logger := t.server, t.listener, t.logger
+	t.running = listener != nil
+	t.mu.Unlock()
+	if listener == nil {
 		return errors.New("grpc transport is not prepared")
 	}
-	t.running = true
-	server := t.server
-	listener := t.listener
-	logger := t.logger
-	t.mu.Unlock()
 
 	logger.Info("starting grpc server", "transport", t.Name(), "addr", listener.Addr().String())
 	err := server.Serve(listener)
@@ -193,16 +168,11 @@ func (t *Transport) stop(ctx context.Context) error {
 	t.stopping.Store(true)
 
 	t.mu.Lock()
-	if !t.prepared {
-		t.mu.Unlock()
+	server, listener, logger, running := t.server, t.listener, t.logger, t.running
+	t.mu.Unlock()
+	if listener == nil {
 		return nil
 	}
-	server := t.server
-	listener := t.listener
-	running := t.running
-	logger := t.logger
-	t.mu.Unlock()
-
 	if !running {
 		server.Stop()
 		return closeListener(listener)
@@ -229,9 +199,6 @@ func (t *Transport) stop(ctx context.Context) error {
 }
 
 func closeListener(listener net.Listener) error {
-	if listener == nil {
-		return nil
-	}
 	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		return fmt.Errorf("close grpc listener: %w", err)
 	}

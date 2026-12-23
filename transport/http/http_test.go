@@ -133,16 +133,8 @@ func TestAddrReportsBoundAddress(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = transport.Stop(context.Background()) })
 
-	address := transport.Addr()
-	if address == nil || address.Network() != "tcp" {
-		t.Fatalf("Addr() = %v, want bound TCP address", address)
-	}
-	_, port, err := net.SplitHostPort(address.String())
-	if err != nil {
-		t.Fatalf("SplitHostPort(Addr()) error = %v", err)
-	}
-	if port == "0" {
-		t.Fatal("Addr() returned unresolved port 0")
+	if address, ok := transport.Addr().(*net.TCPAddr); !ok || address.Port == 0 {
+		t.Fatalf("Addr() = %v, want a TCP address with the port that was bound", transport.Addr())
 	}
 }
 

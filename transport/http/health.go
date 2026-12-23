@@ -1,6 +1,7 @@
 package fwhttp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -36,12 +37,8 @@ type HealthConfig struct {
 }
 
 func (c HealthConfig) withDefaults() HealthConfig {
-	if c.LivePath == "" {
-		c.LivePath = defaultLivePath
-	}
-	if c.ReadyPath == "" {
-		c.ReadyPath = defaultReadyPath
-	}
+	c.LivePath = cmp.Or(c.LivePath, defaultLivePath)
+	c.ReadyPath = cmp.Or(c.ReadyPath, defaultReadyPath)
 	return c
 }
 
@@ -98,13 +95,12 @@ func checkHealthRoutes(adapter Adapter, config HealthConfig) error {
 // serveHealth answers the health endpoints and passes every other request to
 // next.
 func serveHealth(config HealthConfig, health func(context.Context) fw.HealthReport, next http.Handler) http.Handler {
-	live := livenessHandler()
 	ready := readinessHandler(health, config.ShowDetails)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var endpoint http.HandlerFunc
 		switch r.URL.Path {
 		case config.LivePath:
-			endpoint = live
+			endpoint = serveLiveness
 		case config.ReadyPath:
 			endpoint = ready
 		default:
@@ -120,48 +116,39 @@ func serveHealth(config HealthConfig, health func(context.Context) fw.HealthRepo
 	})
 }
 
-func livenessHandler() http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	}
+func serveLiveness(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
 type componentHealthStatus struct {
 	Status string `json:"status"`
 }
 
-type readinessSummary struct {
-	Status string `json:"status"`
-}
-
+// readinessResponse leaves out the components unless details are shown.
 type readinessResponse struct {
 	Status   string                           `json:"status"`
-	Modules  map[string]componentHealthStatus `json:"modules"`
-	Services map[string]componentHealthStatus `json:"services"`
+	Modules  map[string]componentHealthStatus `json:"modules,omitzero"`
+	Services map[string]componentHealthStatus `json:"services,omitzero"`
 }
 
 func readinessHandler(health func(context.Context) fw.HealthReport, showDetails bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		report := health(r.Context())
-		status := "ok"
+		response := readinessResponse{Status: "ok"}
 		if !report.Healthy || report.Degraded {
-			status = "degraded"
+			response.Status = "degraded"
 		}
-		var body any = readinessSummary{Status: status}
 		if showDetails {
-			body = readinessResponse{
-				Status:   status,
-				Modules:  componentStatuses(report.Modules),
-				Services: componentStatuses(report.Services),
-			}
+			response.Modules = componentStatuses(report.Modules)
+			response.Services = componentStatuses(report.Services)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		if !report.Healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
-		_ = json.NewEncoder(w).Encode(body)
+		_ = json.NewEncoder(w).Encode(response)
 	}
 }
 
