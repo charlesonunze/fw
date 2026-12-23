@@ -71,8 +71,8 @@ jobs:
           cd "$RUNNER_TEMP"
           fw new shop --module example.com/shop
           cd shop
-          fw generate module user
-          fw generate module chat --transport grpc
+          fw gen module user
+          fw gen module chat --transport grpc
           go mod tidy
           go vet ./...
           go test -race ./...
