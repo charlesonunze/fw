@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -205,7 +206,7 @@ func All() []framework.Module {
 				t.Fatalf("addToModulesFile() error = %v", err)
 			}
 			imports, list := readModulesList(t, updated)
-			if !equalUnordered(imports, tt.wantImports) {
+			if !slices.Equal(slices.Sorted(slices.Values(imports)), slices.Sorted(slices.Values(tt.wantImports))) {
 				t.Errorf("imports = %q, want %q", imports, tt.wantImports)
 			}
 			if strings.Join(list, "|") != strings.Join(tt.wantList, "|") {
@@ -348,9 +349,7 @@ func TestModuleNamesAreCheckedAgainstTheModulesFile(t *testing.T) {
 func TestModuleAndServiceCanShareANameWithAModulesFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, modulesFile, modulesFileContent)
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	addModule(t, "order-item", ModuleConfig{Router: routerChi})
 	if err := NewService(io.Discard, "order-item", "example.com/app"); err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -387,23 +386,4 @@ func readModulesList(t *testing.T, content []byte) (imports, list []string) {
 		list = append(list, string(content[offset(element.Pos()):offset(element.End())]))
 	}
 	return imports, list
-}
-
-func equalUnordered(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := map[string]int{}
-	for _, s := range a {
-		seen[s]++
-	}
-	for _, s := range b {
-		seen[s]--
-	}
-	for _, count := range seen {
-		if count != 0 {
-			return false
-		}
-	}
-	return true
 }

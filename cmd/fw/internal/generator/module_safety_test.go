@@ -26,8 +26,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 					t.Skip(err)
 				}
 			}
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			startProject(t)
 			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{
 				Transport: tt.transport, Router: tt.router,
 			}); err != nil {

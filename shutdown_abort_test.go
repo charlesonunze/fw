@@ -11,29 +11,6 @@ import (
 	"time"
 )
 
-type controlledService struct {
-	graphService
-	run func(context.Context) error
-}
-
-func (s *controlledService) Run(ctx context.Context) error { return s.run(ctx) }
-
-type controlledModule struct {
-	managedModule
-	run func(context.Context) error
-}
-
-func (m *controlledModule) Run(ctx context.Context) error { return m.run(ctx) }
-
-type controlledTransport struct {
-	managedTransport
-	run     func(context.Context) error
-	stopErr error
-}
-
-func (t *controlledTransport) Run(ctx context.Context) error { return t.run(ctx) }
-func (t *controlledTransport) Stop(context.Context) error    { return t.stopErr }
-
 func TestShutdownAbortsUnfinishedWork(t *testing.T) {
 	for _, kind := range []string{"transport", "module", "service", "module without Stop", "service without Stop", "finalizer runner"} {
 		t.Run(kind, func(t *testing.T) {
@@ -47,21 +24,16 @@ func TestShutdownAbortsUnfinishedWork(t *testing.T) {
 					return nil
 				}
 				app := New(Config{
-					Logger:          slog.New(&lifecycleLogger{recorder: recorder}),
+					Logger:          slog.New(&logRecorder{recorder: recorder}),
 					ShutdownTimeout: 100 * time.Millisecond, FinalizationTimeout: 20 * time.Millisecond,
 				})
-				registerGraphService(t, app, &graphService{name: "postgres", recorder: recorder}, As[graphDatabase]())
-				registerGraphService(t, app, &managedFinalizer{
-					managedService: managedService{name: "observability", recorder: recorder},
-				})
-				module := &controlledModule{
-					managedModule: managedModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder},
-					run:           run,
-				}
-				service := &controlledService{graphService: graphService{name: "river", recorder: recorder}, run: run}
+				registerService(t, app, &fakeService{name: "postgres", recorder: recorder}, As[graphDatabase]())
+				registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability", recorder: recorder}})
+				module := &fakeModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder, run: run}
+				service := &fakeService{name: "river", recorder: recorder, run: run}
 				switch kind {
 				case "transport":
-					app.transports = []Transport{&controlledTransport{managedTransport: managedTransport{name: "http"}, run: run}}
+					app.transports = []Transport{&fakeTransport{name: "http", run: run}}
 				case "module":
 					app.RegisterModules(module)
 				case "module without Stop":
@@ -70,20 +42,20 @@ func TestShutdownAbortsUnfinishedWork(t *testing.T) {
 						Runner
 					}{Module: module, Runner: module})
 				case "service":
-					registerGraphService(t, app, service, DependsOn[graphDatabase]())
+					registerService(t, app, service, DependsOn[graphDatabase]())
 				case "service without Stop":
-					registerGraphService(t, app, struct {
+					registerService(t, app, struct {
 						Service
 						Runner
 					}{Service: service, Runner: service}, DependsOn[graphDatabase]())
 				case "finalizer runner":
-					registerGraphService(t, app, struct {
+					registerService(t, app, struct {
 						Service
 						Runner
 						Finalizer
-					}{Service: service, Runner: service, Finalizer: &graphFinalizer{graphService: service.graphService}})
+					}{Service: service, Runner: service, Finalizer: &fakeFinalizer{fakeService: *service}})
 				}
-				app.RegisterModules(&managedModule{name: "user", recorder: recorder})
+				app.RegisterModules(&fakeModule{name: "user", recorder: recorder})
 
 				startDone := make(chan error, 1)
 				go func() { startDone <- app.Start(t.Context()) }()
@@ -155,15 +127,15 @@ func TestShutdownWaitsBeforeStoppingDependencies(t *testing.T) {
 				app := New(Config{Logger: discardLogger()})
 				dependency := "stop service postgres"
 				if kind == "service" {
-					registerGraphService(t, app, &controlledService{graphService: graphService{name: "river", recorder: recorder}, run: run}, DependsOn[graphDatabase]())
-					registerGraphService(t, app, &graphService{name: "cache", recorder: recorder}, DependsOn[graphDatabase]())
-					registerGraphService(t, app, &graphService{name: "postgres", recorder: recorder}, As[graphDatabase]())
+					registerService(t, app, &fakeService{name: "river", recorder: recorder, run: run}, DependsOn[graphDatabase]())
+					registerService(t, app, &fakeService{name: "cache", recorder: recorder}, DependsOn[graphDatabase]())
+					registerService(t, app, &fakeService{name: "postgres", recorder: recorder}, As[graphDatabase]())
 				} else {
 					dependency = "stop module user"
 					app.RegisterModules(
-						&controlledModule{managedModule: managedModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder}, run: run},
-						&managedModule{name: "auth", imports: []ModuleName{"user"}, recorder: recorder},
-						&managedModule{name: "user", recorder: recorder},
+						&fakeModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder, run: run},
+						&fakeModule{name: "auth", imports: []ModuleName{"user"}, recorder: recorder},
+						&fakeModule{name: "user", recorder: recorder},
 					)
 				}
 				startDone := make(chan error, 1)
@@ -193,20 +165,18 @@ func TestShutdownAbortsStopErrors(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				recorder := &eventRecorder{}
 				stopErr := errors.New("stop failed")
+				stop := func(context.Context) error { return stopErr }
 				app := New(Config{Logger: discardLogger()})
-				registerGraphService(t, app, &graphService{name: "postgres", recorder: recorder}, As[graphDatabase]())
-				registerGraphService(t, app, &managedFinalizer{managedService: managedService{name: "observability", recorder: recorder}})
-				app.RegisterModules(&managedModule{name: "user", recorder: recorder})
+				registerService(t, app, &fakeService{name: "postgres", recorder: recorder}, As[graphDatabase]())
+				registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability", recorder: recorder}})
+				app.RegisterModules(&fakeModule{name: "user", recorder: recorder})
 				switch kind {
 				case "transport":
-					app.transports = []Transport{&controlledTransport{
-						managedTransport: managedTransport{name: "http"}, stopErr: stopErr,
-						run: func(ctx context.Context) error { <-ctx.Done(); return nil },
-					}}
+					app.transports = []Transport{&fakeTransport{name: "http", stop: stop}}
 				case "module":
-					app.RegisterModules(&managedModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder, stopErr: stopErr})
+					app.RegisterModules(&fakeModule{name: "todo", imports: []ModuleName{"user"}, recorder: recorder, stop: stop})
 				case "service", "service without Run":
-					service := &graphService{name: "river", recorder: recorder, stopErr: stopErr}
+					service := &fakeService{name: "river", recorder: recorder, stop: stop}
 					var registered Service = service
 					if kind == "service without Run" {
 						registered = struct {
@@ -214,7 +184,7 @@ func TestShutdownAbortsStopErrors(t *testing.T) {
 							Stopper
 						}{Service: service, Stopper: service}
 					}
-					registerGraphService(t, app, registered, DependsOn[graphDatabase]())
+					registerService(t, app, registered, DependsOn[graphDatabase]())
 				}
 				startDone := make(chan error, 1)
 				go func() { startDone <- app.Start(t.Context()) }()
@@ -238,16 +208,16 @@ func TestStartupTransportStopFailureAbortsCleanup(t *testing.T) {
 	prepareErr := errors.New("prepare failed")
 	stopErr := errors.New("stop failed")
 	recorder := &eventRecorder{}
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	app := New(Config{
 		Logger: slog.New(logger),
 		Transports: []Transport{
-			&controlledTransport{managedTransport: managedTransport{name: "http"}, stopErr: stopErr},
-			&managedTransport{name: "grpc", prepareErr: prepareErr},
+			&fakeTransport{name: "http", stop: func(context.Context) error { return stopErr }},
+			&fakeTransport{name: "grpc", prepare: func(context.Context, TransportDeps) error { return prepareErr }},
 		},
 	})
-	app.RegisterModules(&managedModule{name: "todo", recorder: recorder})
-	registerGraphService(t, app, &managedFinalizer{managedService: managedService{name: "observability", recorder: recorder}})
+	app.RegisterModules(&fakeModule{name: "todo", recorder: recorder})
+	registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability", recorder: recorder}})
 	err := app.Start(t.Context())
 	for _, want := range []error{ErrShutdownIncomplete, prepareErr, stopErr} {
 		if !errors.Is(err, want) {

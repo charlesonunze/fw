@@ -4,197 +4,28 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"reflect"
+	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-type eventRecorder struct {
-	mu     sync.Mutex
-	events []string
-}
-
-func (r *eventRecorder) add(event string) {
-	r.mu.Lock()
-	r.events = append(r.events, event)
-	r.mu.Unlock()
-}
-
-func (r *eventRecorder) snapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), r.events...)
-}
-
-type managedModule struct {
-	name        string
-	imports     []ModuleName
-	recorder    *eventRecorder
-	initStarted chan struct{}
-	blockInit   bool
-	runStarted  chan struct{}
-	runErr      error
-	stopErr     error
-	closeErr    error
-}
-
-func (m *managedModule) Name() ModuleName      { return ModuleName(m.name) }
-func (m *managedModule) Imports() []ModuleName { return m.imports }
-
-func (m *managedModule) Register(*Deps) error {
-	m.recorder.add("register module " + m.name)
-	return nil
-}
-
-func (m *managedModule) Init(ctx context.Context, _ *Deps) error {
-	m.recorder.add("init module " + m.name)
-	if m.initStarted != nil {
-		close(m.initStarted)
-	}
-	if !m.blockInit {
-		return nil
-	}
-	<-ctx.Done()
-	m.recorder.add("init cancelled module " + m.name)
-	return ctx.Err()
-}
-
-func (*managedModule) Health(context.Context) error { return nil }
-
-func (m *managedModule) Run(ctx context.Context) error {
-	m.recorder.add("run module " + m.name)
-	if m.runStarted != nil {
-		close(m.runStarted)
-	}
-	if m.runErr != nil {
-		return m.runErr
-	}
-	<-ctx.Done()
-	m.recorder.add("runner stopped module " + m.name)
-	return ctx.Err()
-}
-
-func (m *managedModule) Stop(context.Context) error {
-	m.recorder.add("stop module " + m.name)
-	return m.stopErr
-}
-
-func (m *managedModule) Close() error {
-	m.recorder.add("close module " + m.name)
-	return m.closeErr
-}
-
-type managedService struct {
-	name       string
-	recorder   *eventRecorder
-	runStarted chan struct{}
-	stopErr    error
-	closeErr   error
-}
-
-type managedFinalizer struct {
-	managedService
-	finalizeStarted chan struct{}
-	releaseFinalize chan struct{}
-	finalizeCtxErr  chan error
-	finalizeBudget  chan time.Duration
-	finalizeErr     error
-}
-
-func (s *managedFinalizer) Finalize(ctx context.Context) error {
-	s.recorder.add("finalize service " + s.name)
-	if s.finalizeStarted != nil {
-		close(s.finalizeStarted)
-	}
-	if s.finalizeCtxErr != nil {
-		s.finalizeCtxErr <- ctx.Err()
-	}
-	if s.finalizeBudget != nil {
-		deadline, _ := ctx.Deadline()
-		s.finalizeBudget <- time.Until(deadline)
-	}
-	if s.releaseFinalize != nil {
-		select {
-		case <-s.releaseFinalize:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return s.finalizeErr
-}
-
-// lifecycleLogger is a slog.Handler that adds the shutdown entries and the
-// final state change to the order of events.
-type lifecycleLogger struct {
-	recorder *eventRecorder
-}
-
-func (*lifecycleLogger) Enabled(context.Context, slog.Level) bool { return true }
-
-func (l *lifecycleLogger) Handle(_ context.Context, record slog.Record) error {
-	switch {
-	case record.Level == slog.LevelInfo && record.Message == "shutdown complete":
-		l.recorder.add("log shutdown complete")
-	case record.Level == slog.LevelError && record.Message == "shutdown incomplete":
-		l.recorder.add("log shutdown incomplete")
-	case record.Level == slog.LevelInfo && record.Message == "application state changed":
-		record.Attrs(func(attr slog.Attr) bool {
-			if attr.Key != "to" || attr.Value.Kind() != slog.KindString {
-				return true
-			}
-			switch attr.Value.String() {
-			case string(appStateClosed):
-				l.recorder.add("log state closed")
-			case string(appStateAborted):
-				l.recorder.add("log state aborted")
-			}
-			return false
-		})
-	}
-	return nil
-}
-
-func (l *lifecycleLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
-
-func (l *lifecycleLogger) WithGroup(string) slog.Handler { return l }
-
-func (s *managedService) Name() string               { return s.name }
-func (*managedService) Health(context.Context) error { return nil }
-
-func (s *managedService) Run(ctx context.Context) error {
-	s.recorder.add("run service " + s.name)
-	if s.runStarted != nil {
-		close(s.runStarted)
-	}
-	<-ctx.Done()
-	s.recorder.add("runner stopped service " + s.name)
-	return ctx.Err()
-}
-
-func (s *managedService) Stop(context.Context) error {
-	s.recorder.add("stop service " + s.name)
-	return s.stopErr
-}
-
-func (s *managedService) Close() error {
-	s.recorder.add("close service " + s.name)
-	return s.closeErr
-}
-
 func TestStartAndStopCoordinateComponentLifecycle(t *testing.T) {
 	recorder := &eventRecorder{}
 	moduleStarted := make(chan struct{})
 	serviceStarted := make(chan struct{})
-	module := &managedModule{name: "todo", recorder: recorder, runStarted: moduleStarted}
-	service := &managedService{name: "postgres", recorder: recorder, runStarted: serviceStarted}
+	module := &fakeModule{name: "todo", recorder: recorder, run: func(ctx context.Context) error {
+		defer recorder.add("runner stopped module todo")
+		return signalRun(moduleStarted)(ctx)
+	}}
+	service := &fakeService{name: "postgres", recorder: recorder, run: func(ctx context.Context) error {
+		defer recorder.add("runner stopped service postgres")
+		return signalRun(serviceStarted)(ctx)
+	}}
 	app := New(Config{Logger: discardLogger()})
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, service)
 	app.RegisterModules(module)
 
 	startDone := make(chan error, 1)
@@ -225,13 +56,12 @@ func TestStartAndStopCoordinateComponentLifecycle(t *testing.T) {
 func TestRunnerFailureStopsApplicationAndPropagates(t *testing.T) {
 	runErr := errors.New("consumer disconnected")
 	recorder := &eventRecorder{}
-	module := &managedModule{name: "notification", recorder: recorder, runErr: runErr}
-	service := &managedService{name: "rabbitmq", recorder: recorder}
 	app := New(Config{Logger: discardLogger()})
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
-	app.RegisterModules(module)
+	registerService(t, app, &fakeService{name: "rabbitmq", recorder: recorder})
+	app.RegisterModules(&fakeModule{
+		name: "notification", recorder: recorder,
+		run: func(context.Context) error { return runErr },
+	})
 
 	err := app.Start(context.Background())
 	if !errors.Is(err, runErr) {
@@ -247,15 +77,40 @@ func TestRunnerFailureStopsApplicationAndPropagates(t *testing.T) {
 	assertBefore(t, events, "close module notification", "close service rabbitmq")
 }
 
+func TestRunnerThatEndsEarlyStopsApplication(t *testing.T) {
+	app := New(Config{Logger: discardLogger()})
+	app.RegisterModules(&fakeModule{name: "notification", run: func(context.Context) error { return nil }})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err := app.Start(ctx)
+	if err == nil || !strings.Contains(err.Error(), `module runner "notification": stopped unexpectedly`) {
+		t.Fatalf("Start() error = %v, want one about the runner that ended", err)
+	}
+}
+
+func TestRunnerErrorWhileStoppingIsReported(t *testing.T) {
+	flushErr := errors.New("flush failed")
+	app := New(Config{Logger: discardLogger()})
+	app.RegisterModules(&fakeModule{name: "notification", run: func(ctx context.Context) error {
+		<-ctx.Done()
+		return flushErr
+	}})
+	stop := startRunningApp(t, app)
+	if err := stop(); !errors.Is(err, flushErr) {
+		t.Fatalf("Start() error = %v, want %v", err, flushErr)
+	}
+}
+
 func TestStopDuringStartupCancelsModuleInit(t *testing.T) {
 	recorder := &eventRecorder{}
 	initStarted := make(chan struct{})
-	module := &managedModule{
-		name:        "todo",
-		recorder:    recorder,
-		initStarted: initStarted,
-		blockInit:   true,
-	}
+	module := &fakeModule{name: "todo", recorder: recorder, init: func(ctx context.Context, _ *Deps) error {
+		close(initStarted)
+		<-ctx.Done()
+		recorder.add("init cancelled module todo")
+		return ctx.Err()
+	}}
 	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(module)
 
@@ -277,19 +132,59 @@ func TestStopDuringStartupCancelsModuleInit(t *testing.T) {
 	assertBefore(t, events, "stop module todo", "close module todo")
 }
 
+// A hook that ignores a shutdown still finishes, but the next step of startup
+// doesn't begin.
+func TestShutdownDuringAHookSkipsTheNextStep(t *testing.T) {
+	for hook, want := range map[string][]string{
+		"register": {"register module user", "close module user"},
+		"init":     {"register module user", "init module user", "stop module user", "close module user"},
+		"prepare": {
+			"register module user", "init module user", "prepare transport http",
+			"stop transport http", "stop module user", "close module user",
+		},
+	} {
+		t.Run(hook, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			recorder := &eventRecorder{}
+			run := func(context.Context) error { t.Error("Run was called"); return nil }
+			module := &fakeModule{name: "user", recorder: recorder, run: run}
+			transport := &fakeTransport{name: "http", recorder: recorder, run: run}
+			switch hook {
+			case "register":
+				module.register = func(*Deps) error { cancel(); return nil }
+			case "init":
+				module.init = func(context.Context, *Deps) error { cancel(); return nil }
+			case "prepare":
+				transport.prepare = func(context.Context, TransportDeps) error { cancel(); return nil }
+			}
+			app := New(Config{Logger: discardLogger(), Transports: []Transport{transport}})
+			app.RegisterModules(module)
+
+			if err := app.Start(ctx); err != nil {
+				t.Fatalf("Start() error = %v", err)
+			}
+			if events := recorder.snapshot(); !slices.Equal(events, want) {
+				t.Fatalf("events = %v, want %v", events, want)
+			}
+		})
+	}
+}
+
 func TestTransportPreparationFailureDoesNotStartRunners(t *testing.T) {
-	recorder := &eventRecorder{}
 	var runnerStarted atomic.Bool
 	prepareErr := errors.New("address already in use")
-	module := &listenFailureModule{
-		managedModule: managedModule{name: "todo", recorder: recorder},
-		runnerStarted: &runnerStarted,
-	}
 	app := New(Config{
-		Logger:     discardLogger(),
-		Transports: []Transport{&managedTransport{name: "http", prepareErr: prepareErr}},
+		Logger: discardLogger(),
+		Transports: []Transport{&fakeTransport{
+			name:    "http",
+			prepare: func(context.Context, TransportDeps) error { return prepareErr },
+		}},
 	})
-	app.RegisterModules(module)
+	app.RegisterModules(&fakeModule{name: "todo", run: func(context.Context) error {
+		runnerStarted.Store(true)
+		return nil
+	}})
 
 	err := app.Start(context.Background())
 	if !errors.Is(err, prepareErr) {
@@ -302,15 +197,14 @@ func TestTransportPreparationFailureDoesNotStartRunners(t *testing.T) {
 
 func TestContextCancellationGracefullyStopsTransports(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	recorder := &eventRecorder{}
 	httpRun := make(chan struct{})
 	grpcRun := make(chan struct{})
-	httpStopped := make(chan struct{})
-	grpcStopped := make(chan struct{})
 	app := New(Config{
 		Logger: discardLogger(),
 		Transports: []Transport{
-			&managedTransport{name: "http", runStarted: httpRun, stopped: httpStopped},
-			&managedTransport{name: "grpc", runStarted: grpcRun, stopped: grpcStopped},
+			&fakeTransport{name: "http", recorder: recorder, run: signalRun(httpRun)},
+			&fakeTransport{name: "grpc", recorder: recorder, run: signalRun(grpcRun)},
 		},
 	})
 
@@ -329,33 +223,36 @@ func TestContextCancellationGracefullyStopsTransports(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("transports did not stop after context cancellation")
 	}
-	waitForSignal(t, httpStopped, "HTTP transport stop")
-	waitForSignal(t, grpcStopped, "gRPC transport stop")
+	assertContains(t, recorder.snapshot(), "stop transport http")
+	assertContains(t, recorder.snapshot(), "stop transport grpc")
 }
 
 func TestTransportFailureStopsApplicationAndPropagates(t *testing.T) {
 	runErr := errors.New("listener failed")
-	stopped := make(chan struct{})
+	recorder := &eventRecorder{}
 	app := New(Config{
-		Logger:     discardLogger(),
-		Transports: []Transport{&managedTransport{name: "http", runErr: runErr, stopped: stopped}},
+		Logger: discardLogger(),
+		Transports: []Transport{&fakeTransport{
+			name: "http", recorder: recorder,
+			run: func(context.Context) error { return runErr },
+		}},
 	})
 
 	err := app.Start(context.Background())
 	if !errors.Is(err, runErr) {
 		t.Fatalf("Start() error = %v, want transport failure", err)
 	}
-	waitForSignal(t, stopped, "transport stop")
+	assertContains(t, recorder.snapshot(), "stop transport http")
 }
 
 func TestReadinessIsUnavailableWhileStopping(t *testing.T) {
 	stopStarted := make(chan struct{})
 	releaseStop := make(chan struct{})
-	module := &blockingStopModule{
-		managedModule: managedModule{name: "todo", recorder: &eventRecorder{}},
-		stopStarted:   stopStarted,
-		releaseStop:   releaseStop,
-	}
+	module := &fakeModule{name: "todo", stop: func(context.Context) error {
+		close(stopStarted)
+		<-releaseStop
+		return nil
+	}}
 	app := New(Config{Logger: discardLogger()})
 	app.RegisterModules(module)
 
@@ -378,95 +275,18 @@ func TestReadinessIsUnavailableWhileStopping(t *testing.T) {
 	}
 }
 
-type listenFailureModule struct {
-	managedModule
-	runnerStarted *atomic.Bool
-}
-
-type managedTransport struct {
-	name       string
-	prepareErr error
-	runErr     error
-	runStarted chan struct{}
-	stopped    chan struct{}
-}
-
-func (t *managedTransport) Name() string { return t.name }
-
-func (t *managedTransport) Prepare(context.Context, TransportDeps) error {
-	return t.prepareErr
-}
-
-func (t *managedTransport) Run(ctx context.Context) error {
-	if t.runStarted != nil {
-		close(t.runStarted)
-	}
-	if t.runErr != nil {
-		return t.runErr
-	}
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (t *managedTransport) Stop(context.Context) error {
-	if t.stopped != nil {
-		close(t.stopped)
-	}
-	return nil
-}
-
-func (m *listenFailureModule) Run(context.Context) error {
-	m.runnerStarted.Store(true)
-	return nil
-}
-
-type blockingStopModule struct {
-	managedModule
-	stopStarted chan struct{}
-	releaseStop chan struct{}
-}
-
-type deadlineStopService struct {
-	managedService
-	stopStarted chan struct{}
-}
-
-func (s *deadlineStopService) Stop(ctx context.Context) error {
-	close(s.stopStarted)
-	<-ctx.Done()
-	// This fixture confirms cleanup completed exactly at the work deadline.
-	return nil
-}
-
-func (m *blockingStopModule) Stop(ctx context.Context) error {
-	close(m.stopStarted)
-	select {
-	case <-m.releaseStop:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 func TestLifecycleAggregatesRunnerAndCloseErrors(t *testing.T) {
 	runErr := errors.New("runner failed")
 	moduleCloseErr := errors.New("module close failed")
 	serviceCloseErr := errors.New("service close failed")
-	recorder := &eventRecorder{}
-	module := &managedModule{
-		name: "todo", recorder: recorder, runErr: runErr,
-		closeErr: moduleCloseErr,
-	}
-	service := &managedService{
-		name: "postgres", recorder: recorder,
-		closeErr: serviceCloseErr,
-	}
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
-	app.RegisterModules(module)
+	registerService(t, app, &fakeService{name: "postgres", close: func() error { return serviceCloseErr }})
+	app.RegisterModules(&fakeModule{
+		name:  "todo",
+		run:   func(context.Context) error { return runErr },
+		close: func() error { return moduleCloseErr },
+	})
 
 	err := app.Start(context.Background())
 	for _, want := range []error{runErr, moduleCloseErr, serviceCloseErr} {
@@ -489,19 +309,16 @@ func TestFinalizerRunsAfterLifecycleLogsAndBlocksStop(t *testing.T) {
 	recorder := &eventRecorder{}
 	finalizeStarted := make(chan struct{})
 	releaseFinalize := make(chan struct{})
-	service := &managedService{name: "postgres", recorder: recorder}
-	finalizer := &managedFinalizer{
-		managedService:  managedService{name: "observability", recorder: recorder},
-		finalizeStarted: finalizeStarted,
-		releaseFinalize: releaseFinalize,
-	}
-	app := New(Config{Logger: slog.New(&lifecycleLogger{recorder: recorder})})
-	if err := app.RegisterService(finalizer); err != nil {
-		t.Fatalf("RegisterService(finalizer) error = %v", err)
-	}
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService(service) error = %v", err)
-	}
+	app := New(Config{Logger: slog.New(&logRecorder{recorder: recorder})})
+	registerService(t, app, &fakeFinalizer{
+		fakeService: fakeService{name: "observability", recorder: recorder},
+		finalize: func(context.Context) error {
+			close(finalizeStarted)
+			<-releaseFinalize
+			return nil
+		},
+	})
+	registerService(t, app, &fakeService{name: "postgres", recorder: recorder})
 
 	startDone := make(chan error, 1)
 	go func() { startDone <- app.Start(context.Background()) }()
@@ -564,28 +381,27 @@ func TestFinalizerReceivesReservedShutdownContext(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				recorder := &eventRecorder{}
-				slowService := &deadlineStopService{
-					managedService: managedService{name: "river", recorder: recorder},
-					stopStarted:    make(chan struct{}),
-				}
-				finalizer := &managedFinalizer{
-					managedService: managedService{name: "observability", recorder: recorder},
-					finalizeCtxErr: make(chan error, 1),
-					finalizeBudget: make(chan time.Duration, 1),
-				}
 				app := New(Config{
 					Logger:              discardLogger(),
 					ShutdownTimeout:     tt.shutdownTimeout,
 					FinalizationTimeout: tt.finalizationTimeout,
 				})
-				if err := app.RegisterService(slowService); err != nil {
-					t.Fatal(err)
-				}
+				// Stopping this service takes all the time there is for it.
+				registerService(t, app, &fakeService{name: "river", stop: func(ctx context.Context) error {
+					<-ctx.Done()
+					return nil
+				}})
+				finalizeErr := errors.New("not finalized")
+				var budget time.Duration
 				if !tt.withoutFinalizer {
-					if err := app.RegisterService(finalizer); err != nil {
-						t.Fatal(err)
-					}
+					registerService(t, app, &fakeFinalizer{
+						fakeService: fakeService{name: "observability"},
+						finalize: func(ctx context.Context) error {
+							deadline, _ := ctx.Deadline()
+							finalizeErr, budget = ctx.Err(), time.Until(deadline)
+							return nil
+						},
+					})
 				}
 
 				startDone := make(chan error, 1)
@@ -609,10 +425,10 @@ func TestFinalizerReceivesReservedShutdownContext(t *testing.T) {
 					t.Fatalf("shutdown work took %s, want %s", elapsed, tt.wantWork)
 				}
 				if !tt.withoutFinalizer {
-					if err := <-finalizer.finalizeCtxErr; err != nil {
-						t.Fatalf("Finalize() context error = %v, want active context", err)
+					if finalizeErr != nil {
+						t.Fatalf("Finalize() context error = %v, want active context", finalizeErr)
 					}
-					if budget := <-finalizer.finalizeBudget; budget != tt.wantReserve {
+					if budget != tt.wantReserve {
 						t.Fatalf("Finalize() budget = %s, want %s", budget, tt.wantReserve)
 					}
 				}
@@ -643,14 +459,14 @@ func TestFinalizationTimeoutCapsTerminalPhase(t *testing.T) {
 					FinalizationTimeout: 40 * time.Millisecond,
 				})
 				for _, name := range []string{"logs", "traces"} {
-					finalizer := &managedFinalizer{
-						managedService:  managedService{name: name, recorder: recorder},
-						releaseFinalize: make(chan struct{}),
-						finalizeCtxErr:  ctxErrors,
-					}
-					if err := app.RegisterService(finalizer); err != nil {
-						t.Fatal(err)
-					}
+					registerService(t, app, &fakeFinalizer{
+						fakeService: fakeService{name: name, recorder: recorder},
+						finalize: func(ctx context.Context) error {
+							ctxErrors <- ctx.Err()
+							<-ctx.Done()
+							return ctx.Err()
+						},
+					})
 				}
 
 				startDone := make(chan error, 1)
@@ -691,25 +507,20 @@ func TestStartupStopFailureSkipsFinalization(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := &eventRecorder{}
 		prepareErr := errors.New("listen failed")
-		module := &blockingStopModule{
-			managedModule: managedModule{name: "todo", recorder: recorder},
-			stopStarted:   make(chan struct{}),
-		}
-		finalizer := &managedFinalizer{
-			managedService: managedService{name: "observability", recorder: recorder},
-			finalizeCtxErr: make(chan error, 1),
-			finalizeBudget: make(chan time.Duration, 1),
-		}
 		app := New(Config{
-			Logger:              discardLogger(),
-			Transports:          []Transport{&managedTransport{name: "http", prepareErr: prepareErr}},
+			Logger: discardLogger(),
+			Transports: []Transport{&fakeTransport{
+				name:    "http",
+				prepare: func(context.Context, TransportDeps) error { return prepareErr },
+			}},
 			ShutdownTimeout:     200 * time.Millisecond,
 			FinalizationTimeout: 80 * time.Millisecond,
 		})
-		app.RegisterModules(module)
-		if err := app.RegisterService(finalizer); err != nil {
-			t.Fatal(err)
-		}
+		app.RegisterModules(&fakeModule{name: "todo", recorder: recorder, stop: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}})
+		registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability", recorder: recorder}})
 
 		startedAt := time.Now()
 		err := app.Start(t.Context())
@@ -729,15 +540,17 @@ func TestStartupStopFailureSkipsFinalization(t *testing.T) {
 
 func TestStopCancellationReachesFinalizer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		finalizer := &managedFinalizer{
-			managedService:  managedService{name: "observability", recorder: &eventRecorder{}},
-			finalizeStarted: make(chan struct{}),
-			releaseFinalize: make(chan struct{}),
-		}
+		recorder := &eventRecorder{}
+		finalizeStarted := make(chan struct{})
 		app := New(Config{Logger: discardLogger()})
-		if err := app.RegisterService(finalizer); err != nil {
-			t.Fatal(err)
-		}
+		registerService(t, app, &fakeFinalizer{
+			fakeService: fakeService{name: "observability", recorder: recorder},
+			finalize: func(ctx context.Context) error {
+				close(finalizeStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
 		startDone := make(chan error, 1)
 		go func() { startDone <- app.Start(t.Context()) }()
 		synctest.Wait()
@@ -745,7 +558,7 @@ func TestStopCancellationReachesFinalizer(t *testing.T) {
 		defer cancel()
 		stopDone := make(chan error, 1)
 		go func() { stopDone <- app.Stop(ctx) }()
-		<-finalizer.finalizeStarted
+		<-finalizeStarted
 		cancel()
 
 		if err := <-stopDone; !errors.Is(err, context.Canceled) {
@@ -754,27 +567,23 @@ func TestStopCancellationReachesFinalizer(t *testing.T) {
 		if err := <-startDone; !errors.Is(err, context.Canceled) {
 			t.Fatalf("Start() error = %v, want cancellation", err)
 		}
-		assertContains(t, finalizer.recorder.snapshot(), "close service observability")
+		assertContains(t, recorder.snapshot(), "close service observability")
 	})
 }
 
 func TestFinalizerErrorsAreAggregated(t *testing.T) {
 	finalizeErr := errors.New("flush failed")
 	closeErr := errors.New("exporter close failed")
-	service := &managedFinalizer{
-		managedService: managedService{
-			name:     "observability",
-			recorder: &eventRecorder{},
-			closeErr: closeErr,
-		},
-		finalizeErr:    finalizeErr,
-		finalizeCtxErr: make(chan error, 1),
-	}
-	logger := &healthTestLogger{}
+	ctxErr := errors.New("not finalized")
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, &fakeFinalizer{
+		fakeService: fakeService{name: "observability", close: func() error { return closeErr }},
+		finalize: func(ctx context.Context) error {
+			ctxErr = ctx.Err()
+			return finalizeErr
+		},
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -784,8 +593,8 @@ func TestFinalizerErrorsAreAggregated(t *testing.T) {
 			t.Errorf("Start() error = %v, missing %v", err, want)
 		}
 	}
-	if err := <-service.finalizeCtxErr; err != nil {
-		t.Fatalf("Finalize() context error = %v, want fresh shutdown context after startup cancellation", err)
+	if ctxErr != nil {
+		t.Fatalf("Finalize() context error = %v, want fresh shutdown context after startup cancellation", ctxErr)
 	}
 	if stopErr := app.Stop(t.Context()); stopErr != err {
 		t.Errorf("Stop() error = %v, want the original result %v", stopErr, err)
@@ -794,7 +603,7 @@ func TestFinalizerErrorsAreAggregated(t *testing.T) {
 }
 
 func TestLifecycleLogsStateTransitions(t *testing.T) {
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	app := New(Config{Logger: slog.New(logger)})
@@ -803,28 +612,27 @@ func TestLifecycleLogsStateTransitions(t *testing.T) {
 		t.Fatalf("Start() error = %v", err)
 	}
 
-	var transitions [][2]string
+	var transitions [][2]any
 	for _, entry := range logger.snapshot() {
-		if entry.msg != "application state changed" {
-			continue
+		if entry.msg == "application state changed" {
+			transitions = append(transitions, [2]any{entry.attrs["from"], entry.attrs["to"]})
 		}
-		values := map[string]string{}
-		for i := 0; i+1 < len(entry.args); i += 2 {
-			key, ok := entry.args[i].(string)
-			if ok {
-				values[key] = entry.args[i+1].(string)
-			}
-		}
-		transitions = append(transitions, [2]string{values["from"], values["to"]})
 	}
-	want := [][2]string{{"new", "starting"}, {"starting", "stopping"}, {"stopping", "closed"}}
-	if !reflect.DeepEqual(transitions, want) {
+	want := [][2]any{{"new", "starting"}, {"starting", "stopping"}, {"stopping", "closed"}}
+	if !slices.Equal(transitions, want) {
 		t.Fatalf("state transitions = %v, want %v", transitions, want)
 	}
 }
 
 func TestLifecycleRejectsInvalidCalls(t *testing.T) {
 	app := New(Config{Logger: discardLogger()})
+	var none context.Context
+	if err := app.Start(none); err == nil || !strings.Contains(err.Error(), "context is nil") {
+		t.Fatalf("Start(nil) error = %v", err)
+	}
+	if err := app.Stop(none); err == nil || !strings.Contains(err.Error(), "context is nil") {
+		t.Fatalf("Stop(nil) error = %v", err)
+	}
 	if err := app.Stop(context.Background()); err == nil || !strings.Contains(err.Error(), "has not been started") {
 		t.Fatalf("Stop() before Start error = %v", err)
 	}
@@ -836,6 +644,9 @@ func TestLifecycleRejectsInvalidCalls(t *testing.T) {
 	}
 	if err := app.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot start from closed state") {
 		t.Fatalf("second Start() error = %v", err)
+	}
+	if err := app.Stop(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stop() with an ended context error = %v", err)
 	}
 }
 
@@ -863,11 +674,11 @@ func waitForAppState(t *testing.T, app *App, want appState) {
 	t.Fatalf("application did not reach %s state", want)
 }
 
-func assertNoErrorLogs(t *testing.T, logger *healthTestLogger) {
+func assertNoErrorLogs(t *testing.T, logger *logRecorder) {
 	t.Helper()
 	for _, entry := range logger.snapshot() {
 		if entry.level == "error" {
-			t.Errorf("terminal error logged by fw: %s %v", entry.msg, entry.args)
+			t.Errorf("terminal error logged by fw: %s %v", entry.msg, entry.attrs)
 		}
 	}
 }

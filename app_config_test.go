@@ -9,8 +9,8 @@ import (
 
 func TestNewAppliesConfigAndCopiesTransports(t *testing.T) {
 	logger := discardLogger()
-	first := &lifecycleTransport{}
-	second := &lifecycleTransport{}
+	first := &fakeTransport{}
+	second := &fakeTransport{}
 	transports := []Transport{first}
 
 	app := New(Config{

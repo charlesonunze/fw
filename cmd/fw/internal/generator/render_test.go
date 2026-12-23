@@ -89,10 +89,7 @@ func TestNewServiceRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 // services, so they can't share a package name.
 func TestModuleAndServiceCannotShareAPackageWithoutAModulesFile(t *testing.T) {
 	t.Run("service after module", func(t *testing.T) {
-		t.Chdir(t.TempDir())
-		if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-			t.Fatal(err)
-		}
+		startProject(t, "order-item")
 		err := NewService(io.Discard, "order_item", "example.com/app")
 		if err == nil || !strings.Contains(err.Error(), "module internal/modules/orderitem already exists") {
 			t.Fatalf("NewService() error = %v, want an existing module error", err)

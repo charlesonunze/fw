@@ -13,13 +13,7 @@ import (
 func TestDecoupleGeneratesStandInsForDependencies(t *testing.T) {
 	for _, transport := range []string{"http", "grpc"} {
 		t.Run(transport, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			for _, name := range []string{"user", "order"} {
-				if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			startProject(t, "user", "order")
 			writeFixture(t, "internal/modules/order/order_dependencies.go", `package order
 
 import "example.com/app/internal/modules/user"
@@ -127,11 +121,7 @@ func New() *Module { return &Module{} }
 }
 
 func TestDecoupleModulePreservesFiles(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "user")
 	files := map[string]string{
 		"templates/welcome.html":  "<h1>Welcome</h1>\n",
 		"migrations/001_init.sql": "CREATE TABLE users (id text);\n",
@@ -181,11 +171,7 @@ func TestDecoupleModuleRejectsSymlinkedAssets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatal(err)
-			}
+			startProject(t, "user")
 			writeFixture(t, "outside.txt", "do not copy")
 			writeFixture(t, "outside/data.txt", "do not copy")
 			link := filepath.Join("internal/modules/user", tt.link)
@@ -228,9 +214,7 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 			if tt.content != "" {
 				writeFixture(t, "go.mod", tt.content)
 			}
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatal(err)
-			}
+			addModule(t, "user", ModuleConfig{Router: routerChi})
 			err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want %q", err, tt.want)

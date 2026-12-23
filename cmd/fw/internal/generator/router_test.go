@@ -43,7 +43,5 @@ func TestMissingRouterDoesNotCreateModule(t *testing.T) {
 	if _, err := os.Stat("internal"); !os.IsNotExist(err) {
 		t.Fatalf("generation wrote files: %v", err)
 	}
-	if err := NewModule(io.Discard, "worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatal(err)
-	}
+	addModule(t, "worker", ModuleConfig{Transport: ModuleTransportNone})
 }

@@ -1,48 +1,21 @@
 package fw
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 )
 
-type registryService struct {
-	name   string
-	closed *int
-}
-
-func (s *registryService) Name() string {
-	return s.name
-}
-
-func (*registryService) Health(context.Context) error { return nil }
-func (*registryService) Publish() string              { return "published" }
-
-func (s *registryService) Close() error {
-	if s.closed != nil {
-		(*s.closed)++
-	}
-	return nil
-}
-
 type registryPublisher interface {
 	Publish() string
 }
 
+func (*fakeService) Publish() string { return "published" }
+
 type registryReader interface {
 	Read() string
 }
-
-type alternateRegistryService struct {
-	name string
-}
-
-func (s *alternateRegistryService) Name() string               { return s.name }
-func (*alternateRegistryService) Health(context.Context) error { return nil }
-func (*alternateRegistryService) Publish() string              { return "alternate" }
-func (*alternateRegistryService) Close() error                 { return nil }
 
 func TestServiceRegistryRegisterReturnsErrors(t *testing.T) {
 	tests := []struct {
@@ -51,8 +24,8 @@ func TestServiceRegistryRegisterReturnsErrors(t *testing.T) {
 		want    string
 	}{
 		{name: "nil interface", want: "nil service"},
-		{name: "typed nil", service: (*registryService)(nil), want: "nil service"},
-		{name: "empty name", service: &registryService{}, want: "name cannot be empty"},
+		{name: "typed nil", service: (*fakeService)(nil), want: "nil service"},
+		{name: "empty name", service: &fakeService{}, want: "name cannot be empty"},
 	}
 
 	for _, tt := range tests {
@@ -66,15 +39,15 @@ func TestServiceRegistryRegisterReturnsErrors(t *testing.T) {
 	}
 
 	registry := NewServiceRegistry()
-	first := &registryService{name: "postgres"}
+	first := &fakeService{name: "postgres"}
 	if err := registry.Register(first); err != nil {
 		t.Fatalf("first Register() error = %v", err)
 	}
-	err := registry.Register(&registryService{name: "postgres"})
+	err := registry.Register(&fakeService{name: "postgres"})
 	if err == nil || !strings.Contains(err.Error(), "already registered") {
 		t.Fatalf("duplicate Register() error = %v, want duplicate error", err)
 	}
-	got, getErr := GetService[*registryService](registry)
+	got, getErr := GetService[*fakeService](registry)
 	if getErr != nil || got != first {
 		t.Fatalf("GetService() = %p, %v; want original %p", got, getErr, first)
 	}
@@ -82,12 +55,12 @@ func TestServiceRegistryRegisterReturnsErrors(t *testing.T) {
 
 func TestServiceRegistryResolvesConcreteTypeWithoutCallingNameOnNil(t *testing.T) {
 	registry := NewServiceRegistry()
-	want := &registryService{name: "rabbitmq"}
+	want := &fakeService{name: "rabbitmq"}
 	if err := registry.Register(want); err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
 
-	got, err := GetService[*registryService](registry)
+	got, err := GetService[*fakeService](registry)
 	if err != nil {
 		t.Fatalf("GetService() error = %v", err)
 	}
@@ -98,7 +71,7 @@ func TestServiceRegistryResolvesConcreteTypeWithoutCallingNameOnNil(t *testing.T
 
 func TestServiceRegistryExposesInterface(t *testing.T) {
 	registry := NewServiceRegistry()
-	want := &registryService{name: "rabbitmq"}
+	want := &fakeService{name: "rabbitmq"}
 	if err := registry.Register(want, As[registryPublisher]()); err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
@@ -112,24 +85,30 @@ func TestServiceRegistryExposesInterface(t *testing.T) {
 	}
 }
 
-func TestServiceRegistryRejectsInvalidInterfaceExposure(t *testing.T) {
+func TestServiceRegistryRejectsInvalidOptions(t *testing.T) {
 	tests := []struct {
 		name    string
-		option  RegistrationOption
+		options []RegistrationOption
 		wantErr string
 	}{
-		{name: "concrete type", option: As[*registryService](), wantErr: "requires an interface"},
-		{name: "unimplemented interface", option: As[registryReader](), wantErr: "does not implement"},
+		{name: "concrete type", options: []RegistrationOption{As[*fakeService]()}, wantErr: "requires an interface"},
+		{name: "unimplemented interface", options: []RegistrationOption{As[registryReader]()}, wantErr: "does not implement"},
+		{
+			name:    "interface given twice",
+			options: []RegistrationOption{As[registryPublisher](), As[registryPublisher]()},
+			wantErr: "exposed more than once",
+		},
+		{name: "nil", options: []RegistrationOption{nil}, wantErr: "option cannot be nil"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			registry := NewServiceRegistry()
-			err := registry.Register(&registryService{name: "rabbitmq"}, tt.option)
+			err := registry.Register(&fakeService{name: "rabbitmq"}, tt.options...)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("Register() error = %v, want error containing %q", err, tt.wantErr)
 			}
-			if _, getErr := GetService[*registryService](registry); getErr == nil {
+			if _, getErr := GetService[*fakeService](registry); getErr == nil {
 				t.Fatal("failed registration exposed the service")
 			}
 		})
@@ -138,29 +117,30 @@ func TestServiceRegistryRejectsInvalidInterfaceExposure(t *testing.T) {
 
 func TestServiceRegistryRejectsDuplicateInterfaceProvider(t *testing.T) {
 	registry := NewServiceRegistry()
-	if err := registry.Register(&registryService{name: "rabbitmq"}, As[registryPublisher]()); err != nil {
+	if err := registry.Register(&fakeService{name: "rabbitmq"}, As[registryPublisher]()); err != nil {
 		t.Fatalf("first Register() error = %v", err)
 	}
 
-	err := registry.Register(&alternateRegistryService{name: "nats"}, As[registryPublisher]())
+	type otherService struct{ fakeService }
+	err := registry.Register(&otherService{fakeService{name: "nats"}}, As[registryPublisher]())
 	if err == nil || !strings.Contains(err.Error(), "already exposed") {
 		t.Fatalf("duplicate provider Register() error = %v, want duplicate error", err)
 	}
-	if _, getErr := GetService[*alternateRegistryService](registry); getErr == nil {
+	if _, getErr := GetService[*otherService](registry); getErr == nil {
 		t.Fatal("failed provider registration exposed the service")
 	}
 }
 
 func TestServiceRegistryReportsAmbiguousConcreteType(t *testing.T) {
 	registry := NewServiceRegistry()
-	if err := registry.Register(&registryService{name: "primary"}); err != nil {
+	if err := registry.Register(&fakeService{name: "primary"}); err != nil {
 		t.Fatalf("primary Register() error = %v", err)
 	}
-	if err := registry.Register(&registryService{name: "replica"}); err != nil {
+	if err := registry.Register(&fakeService{name: "replica"}); err != nil {
 		t.Fatalf("replica Register() error = %v", err)
 	}
 
-	_, err := GetService[*registryService](registry)
+	_, err := GetService[*fakeService](registry)
 	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("GetService() error = %v, want ambiguity error", err)
 	}
@@ -168,11 +148,11 @@ func TestServiceRegistryReportsAmbiguousConcreteType(t *testing.T) {
 
 func TestServiceRegistryZeroValue(t *testing.T) {
 	var registry ServiceRegistry
-	want := &registryService{name: "rabbitmq"}
+	want := &fakeService{name: "rabbitmq"}
 	if err := registry.Register(want, As[registryPublisher]()); err != nil {
 		t.Fatal(err)
 	}
-	got, err := GetService[*registryService](&registry)
+	got, err := GetService[*fakeService](&registry)
 	if err != nil || got != want {
 		t.Fatalf("GetService() = %v, %v; want %v", got, err, want)
 	}
@@ -195,7 +175,7 @@ func TestGetServiceMissingRegistryOrType(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := GetService[*registryService](tt.registry)
+			got, err := GetService[*fakeService](tt.registry)
 			if got != nil || err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("GetService() = %v, %v; want nil and %q", got, err, tt.wantErr)
 			}
@@ -203,9 +183,26 @@ func TestGetServiceMissingRegistryOrType(t *testing.T) {
 	}
 }
 
+func TestMustGetServicePanicsWithoutTheService(t *testing.T) {
+	registry := NewServiceRegistry()
+	want := &fakeService{name: "rabbitmq"}
+	if err := registry.Register(want); err != nil {
+		t.Fatal(err)
+	}
+	if got := MustGetService[*fakeService](registry); got != want {
+		t.Fatalf("MustGetService() = %v, want %v", got, want)
+	}
+	defer func() {
+		if recovered := recover(); !strings.Contains(fmt.Sprint(recovered), "is not registered") {
+			t.Fatalf("MustGetService() panicked with %v, want the missing service", recovered)
+		}
+	}()
+	MustGetService[registryPublisher](registry)
+}
+
 func TestGetServiceFiltersConcreteProviders(t *testing.T) {
 	registry := NewServiceRegistry()
-	services := []*registryService{
+	services := []*fakeService{
 		{name: "hidden_first"}, {name: "user"}, {name: "auth"}, {name: "hidden_last"},
 	}
 	for _, service := range services {
@@ -216,7 +213,7 @@ func TestGetServiceFiltersConcreteProviders(t *testing.T) {
 	tests := []struct {
 		name     string
 		registry *ServiceRegistry
-		want     *registryService
+		want     *fakeService
 		wantErr  string
 	}{
 		{name: "owner", registry: registry.forModule("user", nil), want: services[1]},
@@ -241,7 +238,7 @@ func TestGetServiceFiltersConcreteProviders(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := GetService[*registryService](tt.registry)
+			got, err := GetService[*fakeService](tt.registry)
 			if got != tt.want {
 				t.Fatalf("GetService() = %v, want %v", got, tt.want)
 			}
@@ -263,14 +260,14 @@ func TestServiceRegistryConcurrentRegistrationAndLookup(t *testing.T) {
 	for i := range 16 {
 		workers.Go(func() {
 			<-start
-			want := &registryService{name: fmt.Sprintf("service%d", i)}
+			want := &fakeService{name: fmt.Sprintf("service%d", i)}
 			scope := registry.forModule(ModuleName(want.name), nil)
 			if err := scope.Register(want); err != nil {
 				t.Error(err)
 				return
 			}
 			for range 100 {
-				got, err := GetService[*registryService](scope)
+				got, err := GetService[*fakeService](scope)
 				if err != nil || got != want {
 					t.Errorf("GetService() = %v, %v; want %v", got, err, want)
 					return
@@ -283,18 +280,18 @@ func TestServiceRegistryConcurrentRegistrationAndLookup(t *testing.T) {
 }
 
 func TestAppRegisterServiceReturnsErrorsImmediately(t *testing.T) {
-	closed := 0
+	recorder := &eventRecorder{}
 	app := New(Config{Logger: discardLogger()})
-	first := &registryService{name: "postgres", closed: &closed}
+	first := &fakeService{name: "postgres", recorder: recorder}
 	if err := app.RegisterService(first, As[registryPublisher]()); err != nil {
 		t.Fatalf("first RegisterService() error = %v", err)
 	}
-	got, getErr := GetService[*registryService](app.services)
+	got, getErr := GetService[*fakeService](app.services)
 	if getErr != nil || got != first {
 		t.Fatalf("immediately registered service = %p, %v; want %p", got, getErr, first)
 	}
 
-	err := app.RegisterService(&registryService{name: "postgres", closed: &closed})
+	err := app.RegisterService(&fakeService{name: "postgres", recorder: recorder})
 	if err == nil || !strings.Contains(err.Error(), "already registered") {
 		t.Fatalf("duplicate RegisterService() error = %v, want duplicate error", err)
 	}
@@ -307,15 +304,15 @@ func TestAppRegisterServiceReturnsErrorsImmediately(t *testing.T) {
 	}
 
 	app.closeResources()
-	if closed != 1 {
-		t.Fatalf("closed services = %d, want only the accepted service", closed)
+	if events := recorder.snapshot(); len(events) != 1 {
+		t.Fatalf("closing the resources did %v, want only the accepted service closed", events)
 	}
 }
 
 func TestOptionalReadinessOptionValidation(t *testing.T) {
 	t.Run("rejects registry usage", func(t *testing.T) {
 		registry := NewServiceRegistry()
-		err := registry.Register(&registryService{name: "cache"}, OptionalReadiness())
+		err := registry.Register(&fakeService{name: "cache"}, OptionalReadiness())
 		if err == nil || !strings.Contains(err.Error(), "only valid with App.RegisterService") {
 			t.Fatalf("Register() error = %v, want application service error", err)
 		}
@@ -324,7 +321,7 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 	t.Run("rejects duplicate configuration", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
 		err := app.RegisterService(
-			&registryService{name: "cache"},
+			&fakeService{name: "cache"},
 			OptionalReadiness(),
 			OptionalReadiness(),
 		)
@@ -338,10 +335,8 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 
 	t.Run("records application service metadata", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		service := &registryService{name: "cache"}
-		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-			t.Fatalf("RegisterService() error = %v", err)
-		}
+		service := &fakeService{name: "cache"}
+		registerService(t, app, service, OptionalReadiness())
 		if !app.applicationServices[0].optional {
 			t.Fatal("optional readiness metadata was not recorded")
 		}

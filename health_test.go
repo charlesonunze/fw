@@ -15,99 +15,14 @@ import (
 	"time"
 )
 
-type healthTestModule struct {
-	healthErr error
-	check     func(context.Context) error
-}
-
-func (*healthTestModule) Name() ModuleName                  { return "health" }
-func (*healthTestModule) Imports() []ModuleName             { return nil }
-func (*healthTestModule) Register(*Deps) error              { return nil }
-func (*healthTestModule) Init(context.Context, *Deps) error { return nil }
-func (*healthTestModule) Close() error                      { return nil }
-
-func (m *healthTestModule) Health(ctx context.Context) error {
-	if m.check != nil {
-		return m.check(ctx)
-	}
-	return m.healthErr
-}
-
-type healthTestService struct {
-	name      string
-	healthErr error
-	check     func(context.Context) error
-}
-
-func (s *healthTestService) Name() string {
-	if s.name == "" {
-		return "postgres"
-	}
-	return s.name
-}
-func (s *healthTestService) Health(ctx context.Context) error {
-	if s.check != nil {
-		return s.check(ctx)
-	}
-	return s.healthErr
-}
-func (*healthTestService) Close() error { return nil }
-
-type healthLogEntry struct {
-	level string
-	msg   string
-	args  []any
-}
-
-// healthTestLogger is a slog.Handler that records every entry, with its
-// attributes as the key-value pairs the caller passed. Attributes added
-// through With are dropped: the tests look only at each call's own.
-type healthTestLogger struct {
-	mu      sync.Mutex
-	entries []healthLogEntry
-}
-
-func (*healthTestLogger) Enabled(context.Context, slog.Level) bool { return true }
-
-func (l *healthTestLogger) Handle(_ context.Context, record slog.Record) error {
-	args := make([]any, 0, 2*record.NumAttrs())
-	record.Attrs(func(attr slog.Attr) bool {
-		args = append(args, attr.Key, attr.Value.Any())
-		return true
-	})
-	l.append(strings.ToLower(record.Level.String()), record.Message, args)
-	return nil
-}
-
-func (l *healthTestLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
-
-func (l *healthTestLogger) WithGroup(string) slog.Handler { return l }
-
-func (l *healthTestLogger) append(level, msg string, args []any) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.entries = append(l.entries, healthLogEntry{
-		level: level,
-		msg:   msg,
-		args:  append([]any(nil), args...),
-	})
-}
-
-func (l *healthTestLogger) snapshot() []healthLogEntry {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]healthLogEntry(nil), l.entries...)
-}
-
 func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
-	logger := &healthTestLogger{}
-	module := &healthTestModule{}
-	service := &healthTestService{}
+	var moduleErr, serviceErr error
+	module := &fakeModule{name: "health", health: func(context.Context) error { return moduleErr }}
+	service := &fakeService{name: "postgres", health: func(context.Context) error { return serviceErr }}
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
 	app.health.cacheTTL = 0
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, service)
 	app.RegisterModules(module)
 	markRunning(app)
 
@@ -118,26 +33,26 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 		t.Fatalf("initial healthy check logged %d entries, want 0", got)
 	}
 
-	module.healthErr = errors.New("database unavailable: password=secret")
+	moduleErr = errors.New("database unavailable: password=secret")
 	report := app.evaluateHealth(context.Background())
 	if report.Healthy || report.Modules[string(module.Name())] {
 		t.Fatalf("health report = %+v, want degraded module", report)
 	}
 
 	entries := logger.snapshot()
-	assertHealthLog(t, entries, 0, "warn", "module became unhealthy", module.healthErr.Error())
+	assertHealthLog(t, entries, 0, "warn", "module became unhealthy", moduleErr.Error())
 
-	service.healthErr = errors.New("connection failed: password=secret")
+	serviceErr = errors.New("connection failed: password=secret")
 	app.evaluateHealth(context.Background())
 	entries = logger.snapshot()
-	assertHealthLog(t, entries, 1, "warn", "service became unhealthy", service.healthErr.Error())
+	assertHealthLog(t, entries, 1, "warn", "service became unhealthy", serviceErr.Error())
 
-	module.healthErr = errors.New("cache unavailable")
+	moduleErr = errors.New("cache unavailable")
 	app.evaluateHealth(context.Background())
 	entries = logger.snapshot()
-	assertHealthLog(t, entries, 2, "warn", "module health error changed", module.healthErr.Error())
+	assertHealthLog(t, entries, 2, "warn", "module health error changed", moduleErr.Error())
 
-	module.healthErr = nil
+	moduleErr = nil
 	report = app.evaluateHealth(context.Background())
 	if report.Healthy || !report.Modules[string(module.Name())] || report.Services[service.Name()] {
 		t.Fatalf("partially recovered health report = %+v", report)
@@ -145,7 +60,7 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 	entries = logger.snapshot()
 	assertHealthLog(t, entries, 3, "info", "module recovered", "")
 
-	service.healthErr = nil
+	serviceErr = nil
 	if recovered := app.evaluateHealth(context.Background()); !recovered.Healthy {
 		t.Fatalf("recovered health report = %+v", recovered)
 	}
@@ -159,10 +74,10 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 }
 
 func TestHealthTransitionTrackingIsConcurrent(t *testing.T) {
-	logger := &healthTestLogger{}
-	module := &healthTestModule{healthErr: errors.New("database unavailable")}
+	logger := &logRecorder{}
+	healthErr := errors.New("database unavailable")
 	app := New(Config{Logger: slog.New(logger)})
-	app.RegisterModules(module)
+	app.RegisterModules(&fakeModule{name: "health", health: func(context.Context) error { return healthErr }})
 	markRunning(app)
 
 	const checks = 100
@@ -186,20 +101,16 @@ func TestHealthTransitionTrackingIsConcurrent(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("concurrent transition logs = %d, want 1", len(entries))
 	}
-	assertHealthLog(t, entries, 0, "warn", "module became unhealthy", module.healthErr.Error())
+	assertHealthLog(t, entries, 0, "warn", "module became unhealthy", healthErr.Error())
 }
 
 func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
-	logger := &healthTestLogger{}
-	service := &healthTestService{
-		name:      "cache",
-		healthErr: errors.New("redis unavailable: password=secret"),
-	}
+	logger := &logRecorder{}
+	healthErr := errors.New("redis unavailable: password=secret")
+	service := &fakeService{name: "cache", health: func(context.Context) error { return healthErr }}
 	app := New(Config{Logger: slog.New(logger)})
 	app.health.cacheTTL = 0
-	if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, service, OptionalReadiness())
 	markRunning(app)
 
 	report := app.evaluateHealth(context.Background())
@@ -207,9 +118,9 @@ func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
 		t.Fatalf("optional service health report = %+v, want ready and degraded", report)
 	}
 	entries := logger.snapshot()
-	assertHealthLog(t, entries, 0, "warn", "service became unhealthy", service.healthErr.Error())
+	assertHealthLog(t, entries, 0, "warn", "service became unhealthy", healthErr.Error())
 
-	service.healthErr = nil
+	healthErr = nil
 	report = app.evaluateHealth(context.Background())
 	if !report.Healthy || report.Degraded || !report.Services[service.Name()] {
 		t.Fatalf("recovered optional service health report = %+v, want healthy", report)
@@ -221,21 +132,19 @@ func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
 func TestHealthChecksRunConcurrently(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var checked atomic.Int64
-		app := New(Config{Logger: slog.New(&healthTestLogger{})})
-		app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
+		app := New(Config{Logger: slog.New(&logRecorder{})})
+		app.RegisterModules(&fakeModule{name: "health", health: func(ctx context.Context) error {
 			checked.Add(1)
 			time.Sleep(300 * time.Millisecond)
 			return ctx.Err()
 		}})
 		for name, delay := range map[string]time.Duration{"postgres": 500 * time.Millisecond, "redis": 400 * time.Millisecond} {
-			service := &healthTestService{name: name, check: func(ctx context.Context) error {
+			service := &fakeService{name: name, health: func(ctx context.Context) error {
 				checked.Add(1)
 				time.Sleep(delay)
 				return ctx.Err()
 			}}
-			if err := app.RegisterService(service); err != nil {
-				t.Fatal(err)
-			}
+			registerService(t, app, service)
 		}
 		markRunning(app)
 
@@ -257,12 +166,12 @@ func TestOptionalChecksRunAlongsideRequiredChecks(t *testing.T) {
 		t.Run(fmt.Sprintf("requiredHealthy=%t", requiredHealthy), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var checked atomic.Int64
-				app := New(Config{Logger: slog.New(&healthTestLogger{})})
-				app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
+				app := New(Config{Logger: slog.New(&logRecorder{})})
+				app.RegisterModules(&fakeModule{name: "health", health: func(ctx context.Context) error {
 					checked.Add(1)
 					return ctx.Err()
 				}})
-				postgres := &healthTestService{name: "postgres", check: func(ctx context.Context) error {
+				postgres := &fakeService{name: "postgres", health: func(ctx context.Context) error {
 					checked.Add(1)
 					time.Sleep(500 * time.Millisecond)
 					if !requiredHealthy {
@@ -270,18 +179,14 @@ func TestOptionalChecksRunAlongsideRequiredChecks(t *testing.T) {
 					}
 					return ctx.Err()
 				}}
-				if err := app.RegisterService(postgres); err != nil {
-					t.Fatal(err)
-				}
+				registerService(t, app, postgres)
 				for _, name := range []string{"cache", "search"} {
-					service := &healthTestService{name: name, check: func(ctx context.Context) error {
+					service := &fakeService{name: name, health: func(ctx context.Context) error {
 						checked.Add(1)
 						<-ctx.Done()
 						return ctx.Err()
 					}}
-					if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-						t.Fatal(err)
-					}
+					registerService(t, app, service, OptionalReadiness())
 				}
 				markRunning(app)
 
@@ -318,18 +223,16 @@ func TestHealthOptionalBudgetLeavesTimeForResponse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				app := New(Config{Logger: slog.New(&healthTestLogger{})})
-				app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
+				app := New(Config{Logger: slog.New(&logRecorder{})})
+				app.RegisterModules(&fakeModule{name: "health", health: func(ctx context.Context) error {
 					time.Sleep(tt.requiredDelay)
 					return ctx.Err()
 				}})
-				service := &healthTestService{name: "cache", check: func(ctx context.Context) error {
+				service := &fakeService{name: "cache", health: func(ctx context.Context) error {
 					<-ctx.Done()
 					return nil // A late nil result must not count as healthy.
 				}}
-				if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-					t.Fatal(err)
-				}
+				registerService(t, app, service, OptionalReadiness())
 				markRunning(app)
 				ctx, cancel := context.WithTimeout(t.Context(), tt.callerTimeout)
 				defer cancel()
@@ -356,9 +259,9 @@ func TestHealthOptionalBudgetLeavesTimeForResponse(t *testing.T) {
 func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 	t.Run("before evaluation", func(t *testing.T) {
 		var checked atomic.Int64
-		logger := &healthTestLogger{}
+		logger := &logRecorder{}
 		app := New(Config{Logger: slog.New(logger)})
-		app.RegisterModules(&healthTestModule{check: func(context.Context) error {
+		app.RegisterModules(&fakeModule{name: "health", health: func(context.Context) error {
 			checked.Add(1)
 			return nil
 		}})
@@ -378,10 +281,10 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 	})
 	t.Run("during evaluation", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			logger := &healthTestLogger{}
+			logger := &logRecorder{}
 			app := New(Config{Logger: slog.New(logger)})
 			release := make(chan struct{})
-			app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
+			app.RegisterModules(&fakeModule{name: "health", health: func(ctx context.Context) error {
 				select {
 				case <-release:
 					return nil
@@ -414,14 +317,14 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 
 func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		app := New(Config{Logger: slog.New(&healthTestLogger{})})
-		app.RegisterModules(&healthTestModule{check: func(ctx context.Context) error {
+		app := New(Config{Logger: slog.New(&logRecorder{})})
+		app.RegisterModules(&fakeModule{name: "health", health: func(ctx context.Context) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}})
 		var checked atomic.Int64
 		for _, name := range []string{"cache", "postgres"} {
-			service := &healthTestService{name: name, check: func(context.Context) error {
+			service := &fakeService{name: name, health: func(context.Context) error {
 				checked.Add(1)
 				return nil
 			}}
@@ -429,9 +332,7 @@ func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 			if name == "cache" {
 				options = append(options, OptionalReadiness())
 			}
-			if err := app.RegisterService(service, options...); err != nil {
-				t.Fatal(err)
-			}
+			registerService(t, app, service, options...)
 		}
 		markRunning(app)
 		start := time.Now()
@@ -451,16 +352,14 @@ func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 
 func TestHealthOptionalTimeoutLogsOnlyTransitions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logger := &healthTestLogger{}
+		logger := &logRecorder{}
 		app := New(Config{Logger: slog.New(logger)})
 		app.health.cacheTTL = 0
-		service := &healthTestService{name: "cache", check: func(ctx context.Context) error {
+		service := &fakeService{name: "cache", health: func(ctx context.Context) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
-		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-			t.Fatal(err)
-		}
+		registerService(t, app, service, OptionalReadiness())
 		markRunning(app)
 		for range 2 {
 			app.evaluateHealth(t.Context())
@@ -472,7 +371,7 @@ func TestHealthOptionalTimeoutLogsOnlyTransitions(t *testing.T) {
 		assertHealthLog(t, entries, 0, "warn", "service became unhealthy", context.DeadlineExceeded.Error())
 
 		settleHealth(app)
-		service.check = nil
+		service.health = nil
 		for range 2 {
 			if report := app.evaluateHealth(t.Context()); !report.Healthy || report.Degraded {
 				t.Fatalf("recovered report = %+v", report)
@@ -486,7 +385,7 @@ func TestHealthOptionalTimeoutLogsOnlyTransitions(t *testing.T) {
 	})
 }
 
-func assertHealthLog(t *testing.T, entries []healthLogEntry, index int, level, msg, healthErr string) {
+func assertHealthLog(t *testing.T, entries []logEntry, index int, level, msg, healthErr string) {
 	t.Helper()
 	if len(entries) <= index {
 		t.Fatalf("log entry %d missing from %+v", index, entries)
@@ -495,16 +394,9 @@ func assertHealthLog(t *testing.T, entries []healthLogEntry, index int, level, m
 	if entry.level != level || entry.msg != msg {
 		t.Fatalf("log entry %d = %s %q, want %s %q", index, entry.level, entry.msg, level, msg)
 	}
-	if healthErr == "" {
-		return
+	if healthErr != "" && fmt.Sprint(entry.attrs["error"]) != healthErr {
+		t.Fatalf("log entry %d does not contain error %q: %+v", index, healthErr, entry.attrs)
 	}
-	for i := 0; i+1 < len(entry.args); i += 2 {
-		key, ok := entry.args[i].(string)
-		if ok && key == "error" && fmt.Sprint(entry.args[i+1]) == healthErr {
-			return
-		}
-	}
-	t.Fatalf("log entry %d does not contain error %q: %+v", index, healthErr, entry.args)
 }
 
 // Every probe used to call every dependency (audit probe B2).
@@ -512,8 +404,8 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int64
 		release := make(chan struct{})
-		app := New(Config{Logger: slog.New(&healthTestLogger{})})
-		service := &healthTestService{check: func(ctx context.Context) error {
+		app := New(Config{Logger: slog.New(&logRecorder{})})
+		service := &fakeService{name: "postgres", health: func(ctx context.Context) error {
 			calls.Add(1)
 			select {
 			case <-release:
@@ -522,9 +414,7 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 				return ctx.Err()
 			}
 		}}
-		if err := app.RegisterService(service); err != nil {
-			t.Fatal(err)
-		}
+		registerService(t, app, service)
 		markRunning(app)
 
 		const probes = 200
@@ -553,14 +443,12 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 func TestHealthResultIsReusedBriefly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int64
-		app := New(Config{Logger: slog.New(&healthTestLogger{})})
-		service := &healthTestService{check: func(context.Context) error {
+		app := New(Config{Logger: slog.New(&logRecorder{})})
+		service := &fakeService{name: "postgres", health: func(context.Context) error {
 			calls.Add(1)
 			return nil
 		}}
-		if err := app.RegisterService(service); err != nil {
-			t.Fatal(err)
-		}
+		registerService(t, app, service)
 
 		app.evaluateHealth(t.Context())
 		time.Sleep(healthCacheTTL - time.Millisecond)
@@ -577,8 +465,8 @@ func TestHealthResultIsReusedBriefly(t *testing.T) {
 }
 
 func TestReadinessFollowsAppState(t *testing.T) {
-	app := New(Config{Logger: slog.New(&healthTestLogger{})})
-	app.RegisterModules(&healthTestModule{})
+	app := New(Config{Logger: slog.New(&logRecorder{})})
+	app.RegisterModules(&fakeModule{name: "health"})
 	for _, state := range []appState{
 		appStateNew, appStateStarting, appStateRunning, appStateStopping, appStateClosed, appStateAborted,
 	} {
@@ -606,17 +494,15 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 				// Released last, and also when an assertion fails, so the bubble
 				// can exit and the failure is reported.
 				defer close(release)
-				logger := &healthTestLogger{}
+				logger := &logRecorder{}
 				app := New(Config{Logger: slog.New(logger)})
 				app.health.cacheTTL = 0
-				service := &healthTestService{check: func(context.Context) error {
+				service := &fakeService{name: "postgres", health: func(context.Context) error {
 					calls.Add(1)
 					<-release // ignores cancellation
 					return nil
 				}}
-				if err := app.RegisterService(service, test.options...); err != nil {
-					t.Fatal(err)
-				}
+				registerService(t, app, service, test.options...)
 
 				markRunning(app)
 				before := healthGoroutines()
@@ -644,19 +530,17 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 
 func TestHealthResultAfterDeadlineIsIgnored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logger := &healthTestLogger{}
+		logger := &logRecorder{}
 		app := New(Config{Logger: slog.New(logger)})
-		app.RegisterModules(&healthTestModule{check: func(context.Context) error {
+		app.RegisterModules(&fakeModule{name: "health", health: func(context.Context) error {
 			time.Sleep(4 * time.Second)
 			return nil
 		}})
-		service := &healthTestService{check: func(context.Context) error {
+		service := &fakeService{name: "postgres", health: func(context.Context) error {
 			time.Sleep(2 * time.Second) // ignores its deadline of one second
 			return errors.New("too late")
 		}}
-		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
-			t.Fatal(err)
-		}
+		registerService(t, app, service, OptionalReadiness())
 		markRunning(app)
 
 		if report := app.evaluateHealth(t.Context()); !report.Healthy || !report.Degraded {
@@ -672,9 +556,9 @@ func TestHealthResultAfterDeadlineIsIgnored(t *testing.T) {
 }
 
 func TestHealthCheckPanicReportsUnhealthy(t *testing.T) {
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
-	app.RegisterModules(&healthTestModule{check: func(context.Context) error {
+	app.RegisterModules(&fakeModule{name: "health", health: func(context.Context) error {
 		panic("boom")
 	}})
 	markRunning(app)
@@ -684,45 +568,34 @@ func TestHealthCheckPanicReportsUnhealthy(t *testing.T) {
 	}
 	entries := logger.snapshot()
 	assertHealthLog(t, entries, 0, "warn", "module became unhealthy", "panic: boom")
-	if stack := fmt.Sprint(logAttrs(entries[0].args)["stack"]); !strings.Contains(stack, "health_test.go") {
+	if stack := fmt.Sprint(entries[0].attrs["stack"]); !strings.Contains(stack, "health_test.go") {
 		t.Fatalf("transition log stack = %q, want the panicking frame", stack)
 	}
 }
 
-type healthShutdownModule struct {
-	events  *eventRecorder
-	started chan struct{}
-	once    sync.Once
-}
-
-func (*healthShutdownModule) Name() ModuleName                  { return "probed" }
-func (*healthShutdownModule) Imports() []ModuleName             { return nil }
-func (*healthShutdownModule) Register(*Deps) error              { return nil }
-func (*healthShutdownModule) Init(context.Context, *Deps) error { return nil }
-
-func (m *healthShutdownModule) Health(ctx context.Context) error {
-	m.once.Do(func() { close(m.started) })
-	<-ctx.Done()
-	m.events.add("health check cancelled")
-	return ctx.Err()
-}
-
-func (m *healthShutdownModule) Close() error {
-	m.events.add("close module")
-	return nil
-}
-
 func TestShutdownCancelsHealthChecksBeforeClosingModules(t *testing.T) {
 	events := &eventRecorder{}
-	module := &healthShutdownModule{events: events, started: make(chan struct{})}
-	logger := &healthTestLogger{}
+	started := make(chan struct{})
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
-	app.RegisterModules(module)
+	app.RegisterModules(&fakeModule{
+		name: "probed",
+		health: func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			events.add("health check cancelled")
+			return ctx.Err()
+		},
+		close: func() error {
+			events.add("close module")
+			return nil
+		},
+	})
 	stop := startRunningApp(t, app)
 
 	reports := make(chan HealthReport, 1)
 	go func() { reports <- app.evaluateHealth(context.Background()) }()
-	waitForSignal(t, module.started, "health check")
+	waitForSignal(t, started, "health check")
 	if err := stop(); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -13,68 +12,23 @@ import (
 	"time"
 )
 
-type lifecycleService struct {
-	name   string
-	events *[]string
-}
-
-func (s *lifecycleService) Name() string               { return s.name }
-func (*lifecycleService) Health(context.Context) error { return nil }
-
-func (s *lifecycleService) Close() error {
-	*s.events = append(*s.events, "close service "+s.name)
-	return nil
-}
-
-type lifecycleModule struct {
-	name        string
-	imports     []ModuleName
-	registerErr error
-	initErr     error
-	events      *[]string
-}
-
-func (m *lifecycleModule) Name() ModuleName      { return ModuleName(m.name) }
-func (m *lifecycleModule) Imports() []ModuleName { return m.imports }
-
-func (m *lifecycleModule) Register(*Deps) error {
-	*m.events = append(*m.events, "register module "+m.name)
-	return m.registerErr
-}
-
-func (m *lifecycleModule) Init(context.Context, *Deps) error {
-	*m.events = append(*m.events, "init module "+m.name)
-	return m.initErr
-}
-
-func (*lifecycleModule) Health(context.Context) error { return nil }
-
-func (m *lifecycleModule) Close() error {
-	*m.events = append(*m.events, "close module "+m.name)
-	return nil
-}
-
 // discardLogger returns a logger that drops everything.
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func TestStartClosesResourcesAfterModuleInitFailure(t *testing.T) {
-	var events []string
-	initialized := &lifecycleModule{name: "todo", events: &events}
-	failing := &lifecycleModule{
-		name: "auth", imports: []ModuleName{"todo"},
-		initErr: errors.New("broken wiring"), events: &events,
+	recorder := &eventRecorder{}
+	initialized := &fakeModule{name: "todo", recorder: recorder}
+	failing := &fakeModule{
+		name: "auth", imports: []ModuleName{"todo"}, recorder: recorder,
+		init: func(context.Context, *Deps) error { return errors.New("broken wiring") },
 	}
-	pending := &lifecycleModule{name: "user", imports: []ModuleName{"auth"}, events: &events}
+	pending := &fakeModule{name: "user", imports: []ModuleName{"auth"}, recorder: recorder}
 
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	app := New(Config{Logger: slog.New(logger)})
-	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
-		t.Fatalf("RegisterService(postgres) error = %v", err)
-	}
-	if err := app.RegisterService(&lifecycleService{name: "rabbitmq", events: &events}); err != nil {
-		t.Fatalf("RegisterService(rabbitmq) error = %v", err)
-	}
-	app.RegisterModules(initialized, failing, pending)
+	registerService(t, app, plainService{&fakeService{name: "postgres", recorder: recorder}})
+	registerService(t, app, plainService{&fakeService{name: "rabbitmq", recorder: recorder}})
+	app.RegisterModules(plainModule{initialized}, plainModule{failing}, plainModule{pending})
 
 	err := app.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), `fw: initialize module "auth": broken wiring`) {
@@ -92,26 +46,24 @@ func TestStartClosesResourcesAfterModuleInitFailure(t *testing.T) {
 		"close service rabbitmq",
 		"close service postgres",
 	}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("lifecycle events = %v, want %v", events, want)
 	}
 	assertNoErrorLogs(t, logger)
 }
 
 func TestStartClosesResourcesAfterModuleRegistrationFailure(t *testing.T) {
-	var events []string
-	registered := &lifecycleModule{name: "todo", events: &events}
-	failing := &lifecycleModule{
-		name: "auth", imports: []ModuleName{"todo"},
-		registerErr: errors.New("duplicate service"), events: &events,
+	recorder := &eventRecorder{}
+	registered := &fakeModule{name: "todo", recorder: recorder}
+	failing := &fakeModule{
+		name: "auth", imports: []ModuleName{"todo"}, recorder: recorder,
+		register: func(*Deps) error { return errors.New("duplicate service") },
 	}
-	skipped := &lifecycleModule{name: "user", imports: []ModuleName{"auth"}, events: &events}
+	skipped := &fakeModule{name: "user", imports: []ModuleName{"auth"}, recorder: recorder}
 
 	app := New(Config{Logger: discardLogger()})
-	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
-	app.RegisterModules(registered, failing, skipped)
+	registerService(t, app, plainService{&fakeService{name: "postgres", recorder: recorder}})
+	app.RegisterModules(plainModule{registered}, plainModule{failing}, plainModule{skipped})
 
 	err := app.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), `fw: register module "auth": duplicate service`) {
@@ -125,45 +77,42 @@ func TestStartClosesResourcesAfterModuleRegistrationFailure(t *testing.T) {
 		"close module todo",
 		"close service postgres",
 	}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("lifecycle events = %v, want %v", events, want)
 	}
 }
 
 func TestStartClosesPreRegisteredServicesAfterSetupFailure(t *testing.T) {
-	var events []string
-	var transport *lifecycleTransport
+	recorder := &eventRecorder{}
+	var transport *fakeTransport
 	app := New(Config{
 		Logger:     discardLogger(),
 		Transports: []Transport{transport},
 	})
-	if err := app.RegisterService(&lifecycleService{name: "postgres", events: &events}); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, plainService{&fakeService{name: "postgres", recorder: recorder}})
 
 	err := app.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "transport 0 is nil") {
 		t.Fatalf("Start() error = %v, want nil transport error", err)
 	}
 	want := []string{"close service postgres"}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("lifecycle events = %v, want %v", events, want)
 	}
 }
 
 func TestStartClosesResourcesAfterTransportPreparationFailure(t *testing.T) {
-	var events []string
-	service := &lifecycleService{name: "postgres", events: &events}
-	module := &lifecycleModule{name: "user", events: &events}
+	recorder := &eventRecorder{}
 	prepareErr := errors.New("address already in use")
 	app := New(Config{
-		Logger:     discardLogger(),
-		Transports: []Transport{&lifecycleTransport{prepareErr: prepareErr}},
+		Logger: discardLogger(),
+		Transports: []Transport{&fakeTransport{
+			name:    "http",
+			prepare: func(context.Context, TransportDeps) error { return prepareErr },
+		}},
 	})
-	if err := app.RegisterService(service); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
-	app.RegisterModules(module)
+	registerService(t, app, plainService{&fakeService{name: "postgres", recorder: recorder}})
+	app.RegisterModules(plainModule{&fakeModule{name: "user", recorder: recorder}})
 
 	err := app.Start(context.Background())
 	if !errors.Is(err, prepareErr) {
@@ -175,16 +124,19 @@ func TestStartClosesResourcesAfterTransportPreparationFailure(t *testing.T) {
 		"close module user",
 		"close service postgres",
 	}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("lifecycle events = %v, want %v", events, want)
 	}
 }
 
 func TestStartStopsOnlySuccessfullyPreparedTransports(t *testing.T) {
-	var events []string
+	recorder := &eventRecorder{}
 	prepareErr := errors.New("address already in use")
-	first := &recordingTransport{name: "http", events: &events}
-	second := &recordingTransport{name: "grpc", events: &events, prepareErr: prepareErr}
+	first := &fakeTransport{name: "http", recorder: recorder}
+	second := &fakeTransport{
+		name: "grpc", recorder: recorder,
+		prepare: func(context.Context, TransportDeps) error { return prepareErr },
+	}
 	app := New(Config{
 		Logger:     discardLogger(),
 		Transports: []Transport{first, second},
@@ -199,46 +151,9 @@ func TestStartStopsOnlySuccessfullyPreparedTransports(t *testing.T) {
 		"prepare transport grpc",
 		"stop transport http",
 	}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("transport events = %v, want %v", events, want)
 	}
-}
-
-type lifecycleTransport struct {
-	prepareErr error
-}
-
-func (*lifecycleTransport) Name() string { return "test" }
-
-func (t *lifecycleTransport) Prepare(context.Context, TransportDeps) error {
-	return t.prepareErr
-}
-
-func (*lifecycleTransport) Run(ctx context.Context) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (*lifecycleTransport) Stop(context.Context) error { return nil }
-
-type recordingTransport struct {
-	name       string
-	events     *[]string
-	prepareErr error
-}
-
-func (t *recordingTransport) Name() string { return t.name }
-
-func (t *recordingTransport) Prepare(context.Context, TransportDeps) error {
-	*t.events = append(*t.events, "prepare transport "+t.name)
-	return t.prepareErr
-}
-
-func (*recordingTransport) Run(context.Context) error { return nil }
-
-func (t *recordingTransport) Stop(context.Context) error {
-	*t.events = append(*t.events, "stop transport "+t.name)
-	return nil
 }
 
 // startRunningApp starts app and waits until it is running. The returned stop
@@ -264,10 +179,10 @@ func startRunningApp(t *testing.T, app *App) (stop func() error) {
 func TestRegisterServiceAfterStartFails(t *testing.T) {
 	events := &eventRecorder{}
 	app := New(Config{Logger: discardLogger()})
-	app.RegisterModules(&hookModule{name: "todo", events: events})
+	app.RegisterModules(&fakeModule{name: "todo", recorder: events})
 	stop := startRunningApp(t, app)
 
-	late := &hookService{name: "late", events: events}
+	late := &fakeService{name: "late", recorder: events}
 	if err := app.RegisterService(late); err == nil || !strings.Contains(err.Error(), "register services before Start") {
 		t.Fatalf("RegisterService() after Start error = %v, want a rejection", err)
 	}
@@ -294,7 +209,7 @@ func TestRegisterModulesAfterStartFails(t *testing.T) {
 		}
 	}()
 
-	err := app.RegisterModules(&hookModule{name: "late", events: &eventRecorder{}})
+	err := app.RegisterModules(&fakeModule{name: "late"})
 	if err == nil || !strings.Contains(err.Error(), "register modules before Start") {
 		t.Fatalf("RegisterModules() after Start error = %v, want one naming the misuse", err)
 	}
@@ -306,7 +221,7 @@ func TestRegisterModulesAfterStartFails(t *testing.T) {
 // Late registration used to race with readiness evaluation (audit probe C).
 func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
 	app := New(Config{Logger: discardLogger()})
-	app.RegisterModules(&hookModule{name: "todo", events: &eventRecorder{}})
+	app.RegisterModules(&fakeModule{name: "todo"})
 	stop := startRunningApp(t, app)
 
 	var wg sync.WaitGroup
@@ -319,8 +234,8 @@ func TestLateRegistrationDoesNotRaceWithReadiness(t *testing.T) {
 		wg.Go(func() {
 			name := fmt.Sprintf("late-%d", i)
 			for range 20 {
-				_ = app.RegisterService(&hookService{name: name, events: &eventRecorder{}})
-				_ = app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}})
+				_ = app.RegisterService(&fakeService{name: name})
+				_ = app.RegisterModules(&fakeModule{name: name})
 			}
 		})
 	}
@@ -336,10 +251,10 @@ func TestRegistrationBeforeStartIsSafeForConcurrentUse(t *testing.T) {
 	for i := range 8 {
 		wg.Go(func() {
 			name := fmt.Sprintf("component-%d", i)
-			if err := app.RegisterService(&hookService{name: name, events: &eventRecorder{}}); err != nil {
+			if err := app.RegisterService(&fakeService{name: name}); err != nil {
 				t.Errorf("RegisterService(%s) error = %v", name, err)
 			}
-			if err := app.RegisterModules(&hookModule{name: name, events: &eventRecorder{}}); err != nil {
+			if err := app.RegisterModules(&fakeModule{name: name}); err != nil {
 				t.Errorf("RegisterModules(%s) error = %v", name, err)
 			}
 		})

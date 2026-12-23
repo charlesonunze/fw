@@ -89,6 +89,14 @@ func (m *Module) RegisterGRPC(grpc.ServiceRegistrar) {}
 			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
 		},
 		{
+			name: "method with a server instead of a pointer to one",
+			source: `type Module struct{}
+func New() *Module { return &Module{} }
+func (m *Module) RegisterGRPC(grpc.Server) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
 			name: "method with another package's server",
 			source: `import "example.com/rpc"
 type Module struct{}
@@ -149,11 +157,7 @@ func TestDecoupleModuleRequiresAValidModulePath(t *testing.T) {
 		{"example.com/order-service\nreplace evil.invalid => /tmp", "invalid Go module path"},
 	} {
 		t.Run(tt.modulePath, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatalf("NewModule() error = %v", err)
-			}
+			startProject(t, "order")
 			err := DecoupleModule(io.Discard, "order", "example.com/app", DecoupleConfig{ModulePath: tt.modulePath, Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("DecoupleModule() error = %v, want %q", err, tt.want)
@@ -185,11 +189,7 @@ func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 }
 
 func TestDecoupleModuleRejectsTransportNotImplementedByModule(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":9090", Transport: "grpc", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "does not implement fwgrpc.Module") {
@@ -313,11 +313,7 @@ func TestMoveImports(t *testing.T) {
 }
 
 func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	output := filepath.Join("internal", "modules", "user", "standalone")
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: output, Port: ":8080", Transport: "http", Router: routerChi})
@@ -330,12 +326,8 @@ func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
 }
 
 func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
-	t.Chdir(t.TempDir())
+	startProject(t, "user")
 	t.Setenv("PATH", t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080", Transport: "http", Router: routerChi, LocalFW: frameworkRoot(t)})
 	if err == nil || !strings.Contains(err.Error(), "add local module replacements") {
@@ -347,11 +339,7 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 }
 
 func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "order")
 	proto := func(goPackage string) string {
 		return "syntax = \"proto3\";\n\npackage example.v1;\n\noption go_package = \"" + goPackage + "\";\n\nmessage Item {}\n"
 	}
@@ -396,12 +384,7 @@ func TestDecoupledModuleCompiles(t *testing.T) {
 		t.Skip("skipping decoupled project compilation in short mode")
 	}
 	t.Setenv("GOWORK", "off")
-	t.Chdir(t.TempDir())
-
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "order-item")
 
 	// The module's package has lost its word boundaries; decouple reads them
 	// back from the type its Service creates, and an empty output means
@@ -441,12 +424,8 @@ func TestDecoupledGRPCModuleNeedsNoRouterAdapter(t *testing.T) {
 		t.Skip("skipping decoupled project compilation in short mode")
 	}
 	t.Setenv("GOWORK", "off")
-	t.Chdir(t.TempDir())
-
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t)
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportNone})
 	writeFixture(t, filepath.Join("internal", "modules", "user", "user_grpc.go"), `package user
 
 import "google.golang.org/grpc"
@@ -473,24 +452,4 @@ func (m *Module) RegisterGRPC(*grpc.Server) {}
 	if strings.Contains(string(goMod), "fw/adapters/") {
 		t.Errorf("decoupled gRPC module retained router adapter:\n%s", goMod)
 	}
-}
-
-func writeFixture(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll(%q) error = %v", filepath.Dir(path), err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("WriteFile(%q) error = %v", path, err)
-	}
-}
-
-// writeTemplateFixture writes a file made from a template to path.
-func writeTemplateFixture(t *testing.T, path, tmpl string, data any) {
-	t.Helper()
-	file, err := render(path, tmpl, data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFixture(t, path, string(file.content))
 }

@@ -13,11 +13,7 @@ import (
 )
 
 func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	base := filepath.Join("internal", "modules", "user")
 	want := []string{
@@ -128,9 +124,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 
 func TestNewModuleGeneratesAServiceTest(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatal(err)
-	}
+	addModule(t, "order-item", ModuleConfig{Transport: ModuleTransportNone})
 	content, err := os.ReadFile(filepath.Join("internal", "modules", "orderitem", "orderitem_service_test.go"))
 	if err != nil {
 		t.Fatal(err)
@@ -181,10 +175,7 @@ func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
 
 func TestNewModuleCreatesTransportlessModule(t *testing.T) {
 	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	addModule(t, "worker", ModuleConfig{Transport: ModuleTransportNone})
 
 	base := filepath.Join("internal", "modules", "worker")
 	entries, err := os.ReadDir(base)
@@ -223,12 +214,8 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	if err := checkProtoTools(); err != nil {
 		t.Skip(err)
 	}
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t)
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportGRPC})
 
 	for _, path := range []string{
 		filepath.Join("proto", "user", "v1", "user.proto"),
@@ -364,11 +351,7 @@ func TestModuleTransportValidation(t *testing.T) {
 }
 
 func TestNewModuleRejectsExistingModule(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("first NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
 		t.Fatal("second NewModule() error = nil, want existing module error")
 	}

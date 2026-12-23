@@ -264,11 +264,7 @@ func TestNewProjectRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 
 // A local fw has to have every module that go.mod's replace directives name.
 func TestLocalFWNeedsItsModules(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "user")
 	for _, tt := range []struct{ missing, add string }{
 		{"local fw path", "go.mod"},
 		{"local gRPC transport path", "transport/grpc/go.mod"},

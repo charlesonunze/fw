@@ -35,7 +35,7 @@ func TestRequireFWPinsTheCLIsVersion(t *testing.T) {
 		"":        "github.com/charlesonunze/fw/transport/grpc",
 	} {
 		dir := t.TempDir()
-		writeGoModFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
+		writeFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
 		setCLIVersion(t, "v0.6.0")
 
 		var out bytes.Buffer
@@ -55,7 +55,7 @@ func TestRequireFWPinsTheCLIsVersion(t *testing.T) {
 func TestPinFWModulesLeavesADevelopmentBuildToTidy(t *testing.T) {
 	dir := t.TempDir()
 	const goMod = "module example.com/app\n\ngo 1.26\n"
-	writeGoModFixture(t, filepath.Join(dir, "go.mod"), goMod)
+	writeFixture(t, filepath.Join(dir, "go.mod"), goMod)
 	setCLIVersion(t, "v0.0.0-20261221164805-57acb74f1e7e+dirty")
 
 	var out bytes.Buffer
@@ -87,7 +87,7 @@ func TestRequireGRPCTransportPinsItOnce(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			writeGoModFixture(t, "go.mod", tt.goMod)
+			writeFixture(t, "go.mod", tt.goMod)
 			setCLIVersion(t, "v0.6.0")
 
 			var out bytes.Buffer
@@ -108,13 +108,6 @@ func TestRequireGRPCTransportPinsItOnce(t *testing.T) {
 				t.Errorf("requireGRPCTransport() printed %q, want %q", out.String(), tt.printed)
 			}
 		})
-	}
-}
-
-func writeGoModFixture(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -161,7 +154,7 @@ func TestWarnAboutOtherRelease(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if tt.goMod != "" {
-				writeGoModFixture(t, filepath.Join(dir, "go.mod"), tt.goMod)
+				writeFixture(t, filepath.Join(dir, "go.mod"), tt.goMod)
 			}
 			setCLIVersion(t, tt.cli)
 			var out bytes.Buffer

@@ -3,7 +3,6 @@ package generator
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,16 +108,13 @@ func TestDecoupleReportsRemainingSourceImports(t *testing.T) {
 		{"grpc", "grpc", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			startProject(t)
 			cfg := ModuleConfig{Router: tt.router}
 			if tt.transport == "grpc" {
 				cfg.Transport = ModuleTransportNone
 			}
 			for _, name := range []string{"order", "user"} {
-				if err := NewModule(io.Discard, name, "example.com/app", cfg); err != nil {
-					t.Fatal(err)
-				}
+				addModule(t, name, cfg)
 			}
 			if tt.transport == "grpc" {
 				writeFixture(t, "internal/modules/order/order_grpc.go", `package order
@@ -188,11 +184,7 @@ import (
 }
 
 func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "user")
 	writeDecoupleAssetFixture(t)
 	var buffer bytes.Buffer
 	if err := DecoupleModule(&buffer, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
@@ -210,13 +202,7 @@ func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 func TestDecoupleIntoTheSourcesModulePath(t *testing.T) {
 	for _, modulePath := range []string{"example.com/app/microservices/order", "example.com/app"} {
 		t.Run(modulePath, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			for _, name := range []string{"order", "user"} {
-				if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			startProject(t, "order", "user")
 			writeFixture(t, "internal/modules/order/order_dependencies.go", `package order
 
 import (

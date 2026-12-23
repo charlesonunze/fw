@@ -92,7 +92,7 @@ func newServiceOrderingFixture(edges [][]int, registration []int) serviceOrderin
 	services := make([]applicationService, len(edges))
 	keys := make([]reflect.Type, len(edges))
 	for i := range edges {
-		services[i] = applicationService{Service: &graphService{name: fmt.Sprintf("service-%04d", i)}}
+		services[i] = applicationService{Service: &fakeService{name: fmt.Sprintf("service-%04d", i)}}
 		// Synthetic keys isolate graph ordering from public interface registration.
 		keys[i] = reflect.ArrayOf(i+1, reflect.TypeFor[byte]())
 		fixture.registry.state.providers[keys[i]] = []serviceProvider{{name: services[i].Name(), service: services[i].Service}}
