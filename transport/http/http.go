@@ -1,3 +1,11 @@
+// Package fwhttp serves the modules of an fw application over HTTP.
+//
+// A [Transport] owns one HTTP server. An [Adapter] connects it to the router
+// that the modules use: package adapters/chi is for chi, and adapters/gin for
+// gin. Modules without routes are left alone.
+//
+// The transport also answers the health endpoints, recovers panics in handlers
+// and limits the size of request bodies. See [Config] and [HealthConfig].
 package fwhttp
 
 import (

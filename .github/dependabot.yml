@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    # The root module requires nothing.
+    directories: [/transport/grpc, /cmd/fw, /adapters/chi, /adapters/gin]
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    groups:
+      go-modules:
+        patterns: ['*']
+    ignore:
+      # Each release sets this version in every module.
+      - dependency-name: github.com/charlesonunze/fw
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    groups:
+      actions:
+        patterns: ['*']
