@@ -10,7 +10,7 @@ on:
       - 'cmd/fw/v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   configure:
@@ -45,9 +45,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: configure
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ needs.configure.outputs.directory }}/go.mod
           # The root module has no requirements, so it has no go.sum.
@@ -96,12 +96,14 @@ jobs:
     if: needs.configure.outputs.github_release == 'true'
     runs-on: ubuntu-latest
     needs: [configure, test]
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: fw ${{ github.ref_name }}
           generate_release_notes: true
