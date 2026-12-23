@@ -10,8 +10,9 @@ import (
 
 func newGenerateCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "generate",
-		Short: "Generate code (modules, services, protos, etc.)",
+		Use:     "gen",
+		Aliases: []string{"generate", "g"},
+		Short:   "Generate code (modules, services, protos, etc.)",
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
 		},
@@ -23,15 +24,16 @@ func newGenerateCommand() *cobra.Command {
 func newModuleCommand() *cobra.Command {
 	var config generator.ModuleConfig
 	cmd := &cobra.Command{
-		Use:   "module <name>",
-		Short: "Generate a flat, self-contained module with consistently prefixed files",
+		Use:     "module <name>",
+		Aliases: []string{"mod", "m"},
+		Short:   "Generate a flat, self-contained module with consistently prefixed files",
 		Long: `Generate a flat, self-contained module with consistently prefixed files.
 
 Name it with lowercase words separated by hyphens. order-item gives package
 orderitem, type OrderItem, route /order-item and const Name "order-item".
 
 Supported transports are http, grpc, and none. HTTP is the default. Add
-another transport later with 'fw generate transport'.`,
+another transport later with 'fw gen transport'.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			modPath, err := generator.DetectModulePath(".")
@@ -48,8 +50,9 @@ another transport later with 'fw generate transport'.`,
 
 func newServiceCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "service <name>",
-		Short: "Generate a standalone application service",
+		Use:     "service <name>",
+		Aliases: []string{"svc", "s"},
+		Short:   "Generate a standalone application service",
 		Long: `Generate a standalone application service.
 
 Name it with lowercase words separated by hyphens. rate-limiter gives package
@@ -68,8 +71,9 @@ ratelimiter and the service name "rate-limiter".`,
 func newTransportCommand() *cobra.Command {
 	var config generator.ModuleConfig
 	cmd := &cobra.Command{
-		Use:   "transport <module>",
-		Short: "Add an HTTP or gRPC transport to an existing module",
+		Use:     "transport <module>",
+		Aliases: []string{"t"},
+		Short:   "Add an HTTP or gRPC transport to an existing module",
 		Long: `Add an HTTP or gRPC transport to an existing module.
 
 --transport http writes <package>_http.go for the project's router.
@@ -92,8 +96,9 @@ func newTransportCommand() *cobra.Command {
 
 func newProtoCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "proto [module]",
-		Short: "Scaffold a .proto file for a module and generate Go code via protoc",
+		Use:     "proto [module]",
+		Aliases: []string{"p"},
+		Short:   "Scaffold a .proto file for a module and generate Go code via protoc",
 		Long: `With a module name: creates proto/<package>/v1/<package>.proto, where buf
 expects it, and generates its Go code in the module's pb directory.
 Without arguments: regenerates Go code for every .proto file under proto/

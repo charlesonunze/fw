@@ -129,7 +129,7 @@ func existingModule(input string) (names, error) {
 	}
 	switch len(found) {
 	case 0:
-		return names{}, fmt.Errorf("module %q not found at %s: run 'fw generate module %s' first", input, moduleDir(n), input)
+		return names{}, fmt.Errorf("module %q not found at %s: run 'fw gen module %s' first", input, moduleDir(n), input)
 	case 1:
 		return readModule(found[0])
 	default:

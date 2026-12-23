@@ -30,7 +30,7 @@ type decoupleData struct {
 	GoVersion   string // the source project's, e.g. "1.26.9"
 }
 
-// DecoupleConfig says what fw decouple generates.
+// DecoupleConfig says what fw dec generates.
 type DecoupleConfig struct {
 	ModulePath string // the new service's Go module path
 	Output     string // its directory; empty means microservices/<name>
@@ -653,8 +653,8 @@ type moduleProto struct {
 
 // moduleProtos returns the proto files under proto/ whose go_package is in
 // the module at internal/modules/<dir>, or in one of its packages, so that
-// fw generate proto can regenerate the module's code in the new project. A
-// project without proto/ has none.
+// fw gen proto can regenerate the module's code in the new project. A project
+// without proto/ has none.
 func moduleProtos(dir, modPath, newModPath string) ([]moduleProto, error) {
 	if err := validateLocalDirectoryPath("proto"); err != nil {
 		return nil, err

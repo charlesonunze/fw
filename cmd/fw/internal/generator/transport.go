@@ -215,13 +215,13 @@ func checkTransportNeeds(n names, files []renderedFile) error {
 	} {
 		if !fields[field.name] {
 			return fmt.Errorf(
-				"module %q has no %s field, which the new file uses: add %q to the Module struct in %s and set it in Register with %q, as fw generate module does",
+				"module %q has no %s field, which the new file uses: add %q to the Module struct in %s and set it in Register with %q, as fw gen module does",
 				n.Kebab, field.name, field.declaration, modulePath, field.assignment,
 			)
 		}
 	}
 	if servicePath == "" {
-		return fmt.Errorf("module %q declares no Service interface, which the new file calls: add one with Create and GetByID, as fw generate module does", n.Kebab)
+		return fmt.Errorf("module %q declares no Service interface, which the new file calls: add one with Create and GetByID, as fw gen module does", n.Kebab)
 	}
 	for _, method := range []string{"Create", "GetByID"} {
 		if !methods[method] && !embedsLocal {

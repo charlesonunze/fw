@@ -13,9 +13,10 @@ import (
 func newDecoupleCommand() *cobra.Command {
 	var cfg generator.DecoupleConfig
 	cmd := &cobra.Command{
-		Use:   "decouple <module>",
-		Short: "Scaffold a standalone service project from a module",
-		Args:  cobra.ExactArgs(1),
+		Use:     "dec <module>",
+		Aliases: []string{"decouple", "d"},
+		Short:   "Scaffold a standalone service project from a module",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			moduleName := args[0]
 

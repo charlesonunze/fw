@@ -6,10 +6,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
+
+	"github.com/spf13/cobra"
 )
 
 func TestVersionCommandAndFlag(t *testing.T) {
@@ -29,6 +32,74 @@ func TestVersionCommandAndFlag(t *testing.T) {
 	}
 }
 
+func TestShortForms(t *testing.T) {
+	for typed, want := range map[string]string{
+		"new":      "fw new",
+		"n":        "fw new",
+		"-n":       "fw new",
+		"gen":      "fw gen",
+		"generate": "fw gen",
+		"g":        "fw gen",
+		"-g":       "fw gen",
+		"dec":      "fw dec",
+		"decouple": "fw dec",
+		"d":        "fw dec",
+		"-d":       "fw dec",
+
+		"gen module":         "fw gen module",
+		"gen mod":            "fw gen module",
+		"-g m":               "fw gen module",
+		"gen service":        "fw gen service",
+		"gen svc":            "fw gen service",
+		"-g s":               "fw gen service",
+		"generate transport": "fw gen transport",
+		"-g t":               "fw gen transport",
+		"generate proto":     "fw gen proto",
+		"-g p":               "fw gen proto",
+	} {
+		root := newRootCommand()
+		cmd, rest, err := root.Find(expandLetter(root, strings.Fields(typed)))
+		if err != nil || cmd.CommandPath() != want || len(rest) > 0 {
+			t.Errorf("fw %s finds %q with arguments %q, error %v; want %q", typed, cmd.CommandPath(), rest, err, want)
+		}
+	}
+
+	// Anything else reaches Cobra as it was typed.
+	for _, args := range [][]string{{}, {"-v"}, {"-h"}, {"-x"}, {"-"}, {"--gen"}, {"dev", "-g"}} {
+		if got := expandLetter(newRootCommand(), args); !slices.Equal(got, args) {
+			t.Errorf("expandLetter(%q) = %q, want no change", args, got)
+		}
+	}
+
+	t.Chdir(t.TempDir())
+	writeCLIFile(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	if err := executeCLI(t, "-g", "m", "user", "--transport", "none"); err != nil {
+		t.Fatalf("fw -g m user = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join("internal", "modules", "user", "user_module.go")); err != nil {
+		t.Errorf("fw -g m user made no module: %v", err)
+	}
+}
+
+// Cobra runs the first command that matches, so it wouldn't report two
+// commands with the same short form.
+func TestCommandNamesDontClash(t *testing.T) {
+	var check func(*cobra.Command)
+	check = func(parent *cobra.Command) {
+		taken := map[string]string{"h": "--help", "v": "--version"}
+		for _, cmd := range parent.Commands() {
+			for _, name := range append([]string{cmd.Name()}, cmd.Aliases...) {
+				if other := taken[name]; other != "" {
+					t.Errorf("%q is both %s and %s", name, other, cmd.CommandPath())
+				}
+				taken[name] = cmd.CommandPath()
+			}
+			check(cmd)
+		}
+	}
+	check(newRootCommand())
+}
+
 func TestCommandFlagsAreIndependent(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -44,19 +115,19 @@ func TestCommandFlagsAreIndependent(t *testing.T) {
 		},
 		{
 			name:     "module",
-			path:     []string{"generate", "module"},
+			path:     []string{"gen", "module"},
 			flags:    []string{"--transport", "none", "--router", "gin"},
 			defaults: map[string]string{"transport": "http", "router": ""},
 		},
 		{
 			name:     "transport",
-			path:     []string{"generate", "transport"},
+			path:     []string{"gen", "transport"},
 			flags:    []string{"--transport", "grpc", "--router", "gin"},
 			defaults: map[string]string{"transport": "", "router": ""},
 		},
 		{
-			name:     "decouple",
-			path:     []string{"decouple"},
+			name:     "dec",
+			path:     []string{"dec"},
 			flags:    []string{"--module", "example.com/first", "--output", "standalone", "--port", ":9090", "--transport", "grpc", "--router", "gin", "--local", "../fw"},
 			defaults: map[string]string{"module": "", "output": "", "port": ":8081", "transport": "http", "router": "", "local": ""},
 		},
@@ -96,29 +167,29 @@ func TestExecuteDoesNotRetainState(t *testing.T) {
 	}{
 		{
 			name:   "transport after success",
-			args:   []string{"generate", "module", "first", "--transport", "none"},
+			args:   []string{"gen", "module", "first", "--transport", "none"},
 			router: "chi",
 		},
 		{
 			name:      "transport after failure",
-			args:      []string{"generate", "module", "first", "--transport", "invalid"},
+			args:      []string{"gen", "module", "first", "--transport", "invalid"},
 			wantError: true,
 			router:    "chi",
 		},
 		{
 			name:      "flags after parse failure",
-			args:      []string{"generate", "module", "first", "--transport", "none", "--unknown"},
+			args:      []string{"gen", "module", "first", "--transport", "none", "--unknown"},
 			wantError: true,
 			router:    "chi",
 		},
 		{
 			name:   "router from project metadata",
-			args:   []string{"generate", "module", "first", "--router", "chi"},
+			args:   []string{"gen", "module", "first", "--router", "chi"},
 			router: "gin",
 		},
 		{
 			name:   "help",
-			args:   []string{"generate", "module", "--help"},
+			args:   []string{"gen", "module", "--help"},
 			router: "chi",
 		},
 	}
@@ -132,7 +203,7 @@ func TestExecuteDoesNotRetainState(t *testing.T) {
 			}
 
 			writeCLIFile(t, ".fw.json", `{"router":"`+tt.router+`"}`)
-			if err := executeCLI(t, "generate", "module", "user"); err != nil {
+			if err := executeCLI(t, "gen", "module", "user"); err != nil {
 				t.Fatalf("second Execute() = %v", err)
 			}
 			handler, err := os.ReadFile(filepath.Join("internal", "modules", "user", "user_http.go"))
@@ -154,13 +225,13 @@ func TestGenerateTransport(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeCLIFile(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
 	writeCLIFile(t, ".fw.json", `{"router":"gin"}`)
-	if err := executeCLI(t, "generate", "module", "order-item", "--transport", "none"); err != nil {
+	if err := executeCLI(t, "gen", "module", "order-item", "--transport", "none"); err != nil {
 		t.Fatal(err)
 	}
-	if err := executeCLI(t, "generate", "transport", "order-item"); err == nil || !strings.Contains(err.Error(), `required flag(s) "transport" not set`) {
+	if err := executeCLI(t, "gen", "transport", "order-item"); err == nil || !strings.Contains(err.Error(), `required flag(s) "transport" not set`) {
 		t.Fatalf("Execute() without --transport = %v, want a required flag error", err)
 	}
-	if err := executeCLI(t, "generate", "transport", "order-item", "--transport", "http"); err != nil {
+	if err := executeCLI(t, "gen", "transport", "order-item", "--transport", "http"); err != nil {
 		t.Fatalf("Execute() = %v", err)
 	}
 	handler, err := os.ReadFile(filepath.Join("internal", "modules", "orderitem", "orderitem_http.go"))
@@ -170,7 +241,7 @@ func TestGenerateTransport(t *testing.T) {
 	if !strings.Contains(string(handler), "github.com/gin-gonic/gin") {
 		t.Fatalf("added HTTP handler doesn't use the project's router:\n%s", handler)
 	}
-	if err := executeCLI(t, "generate", "transport", "order-item", "--transport", "http"); err == nil || !strings.Contains(err.Error(), "already has HTTP") {
+	if err := executeCLI(t, "gen", "transport", "order-item", "--transport", "http"); err == nil || !strings.Contains(err.Error(), "already has HTTP") {
 		t.Fatalf("second Execute() = %v, want an existing transport error", err)
 	}
 }
@@ -180,9 +251,9 @@ func TestDecoupleDefaultsAfterCustomFlags(t *testing.T) {
 	writeCLIFile(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
 	writeCLIFile(t, ".fw.json", `{"router":"chi"}`)
 	for _, args := range [][]string{
-		{"generate", "module", "user"},
-		{"decouple", "user", "--module", "example.com/custom", "--output", "custom", "--port", ":9090", "--router", "chi"},
-		{"decouple", "user", "--module", "example.com/user-service"},
+		{"gen", "module", "user"},
+		{"dec", "user", "--module", "example.com/custom", "--output", "custom", "--port", ":9090", "--router", "chi"},
+		{"dec", "user", "--module", "example.com/user-service"},
 	} {
 		if err := executeCLI(t, args...); err != nil {
 			t.Fatalf("Execute(%v) = %v", args, err)
@@ -257,7 +328,7 @@ func TestDecouplePromptsForTheModulePath(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeCLIFile(t, "go.mod", "module example.com/acme/app\n\ngo 1.26.9\n")
 	writeCLIFile(t, ".fw.json", `{"router":"chi"}`)
-	if err := executeCLI(t, "generate", "module", "user"); err != nil {
+	if err := executeCLI(t, "gen", "module", "user"); err != nil {
 		t.Fatal(err)
 	}
 	cmd := newRootCommand()
@@ -266,7 +337,7 @@ func TestDecouplePromptsForTheModulePath(t *testing.T) {
 	cmd.SetErr(io.Discard)
 	// The answer may end the input without a newline.
 	cmd.SetIn(strings.NewReader("  example.com/acme/users"))
-	cmd.SetArgs([]string{"decouple", "user"})
+	cmd.SetArgs([]string{"dec", "user"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("Execute() = %v", err)
 	}
@@ -288,11 +359,11 @@ func TestUsageIsPrintedOnlyForUsageErrors(t *testing.T) {
 		args  []string
 		usage bool
 	}{
-		{[]string{"dev"}, false},                                // no go.mod
-		{[]string{"decouple", "user", "--port", "8081"}, false}, // a flag's value, checked when it runs
+		{[]string{"dev"}, false},                           // no go.mod
+		{[]string{"dec", "user", "--port", "8081"}, false}, // a flag's value, checked when it runs
 		{[]string{"dev", "--bogus"}, true},
-		{[]string{"generate", "module"}, true},
-		{[]string{"generate", "transport", "user"}, true}, // without the required --transport
+		{[]string{"gen", "module"}, true},
+		{[]string{"gen", "transport", "user"}, true}, // without the required --transport
 	} {
 		cmd := newRootCommand()
 		var output bytes.Buffer

@@ -17,15 +17,15 @@ import (
 )
 
 // modulesFile lists a project's modules for cmd/main.go to register. fw new
-// writes it, and fw generate module adds each new module to it. Projects
-// made before it existed register modules in cmd/main.go instead.
+// writes it, and fw gen module adds each new module to it. Projects made
+// before it existed register modules in cmd/main.go instead.
 var modulesFile = filepath.Join("internal", "modules", "modules.go")
 
 const fwImportPath = "github.com/charlesonunze/fw"
 
-// modulesFileContent is the modules file that fw new writes. fw generate
-// module adds to the list that All returns, and leaves the rest of the file
-// as it is.
+// modulesFileContent is the modules file that fw new writes. fw gen module
+// adds to the list that All returns, and leaves the rest of the file as it
+// is.
 const modulesFileContent = `// Package modules lists the application's modules.
 package modules
 
@@ -33,8 +33,8 @@ import (
 	"github.com/charlesonunze/fw"
 )
 
-// All returns the modules that cmd/main.go registers. fw generate module adds
-// each new module to the list.
+// All returns the modules that cmd/main.go registers. fw gen module adds each
+// new module to the list.
 func All() []fw.Module {
 	return []fw.Module{}
 }
