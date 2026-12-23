@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -15,35 +15,16 @@ var errStopRequested = errors.New("fw: stop requested")
 // Remaining resources and finalizers are left open for process-level termination.
 var ErrShutdownIncomplete = errors.New("fw: shutdown incomplete")
 
-type appState uint8
+type appState string
 
 const (
-	appStateNew appState = iota
-	appStateStarting
-	appStateRunning
-	appStateStopping
-	appStateClosed
-	appStateAborted
+	appStateNew      appState = "new"
+	appStateStarting appState = "starting"
+	appStateRunning  appState = "running"
+	appStateStopping appState = "stopping"
+	appStateClosed   appState = "closed"
+	appStateAborted  appState = "aborted"
 )
-
-func (s appState) String() string {
-	switch s {
-	case appStateNew:
-		return "new"
-	case appStateStarting:
-		return "starting"
-	case appStateRunning:
-		return "running"
-	case appStateStopping:
-		return "stopping"
-	case appStateClosed:
-		return "closed"
-	case appStateAborted:
-		return "aborted"
-	default:
-		return "unknown"
-	}
-}
 
 // Start initializes the application, runs configured transports and background
 // components, and blocks until ctx is cancelled, Stop is called, or a component
@@ -58,17 +39,14 @@ func (s appState) String() string {
 // managed logging services may already be closed when Start returns.
 func (a *App) Start(ctx context.Context) error {
 	if ctx == nil {
-		return fmt.Errorf("fw: start context is nil")
-	}
-
-	a.ensureLogger()
-	if err := a.beginStart(); err != nil {
-		return err
+		return errors.New("fw: start context is nil")
 	}
 
 	runtimeCtx, cancelRuntime := context.WithCancelCause(ctx)
-	a.installRuntimeCancel(cancelRuntime)
 	defer cancelRuntime(nil)
+	if err := a.beginStart(cancelRuntime); err != nil {
+		return err
+	}
 
 	if err := a.setup(); err != nil {
 		return a.shutdownStartup(shutdownTrigger{cause: err}, err, nil)
@@ -94,12 +72,7 @@ func (a *App) Start(ctx context.Context) error {
 		return a.shutdownStartup(trigger, nil, nil)
 	}
 
-	transportDeps := TransportDeps{
-		Modules: append([]Module(nil), a.modules...),
-		Logger:  a.logger,
-		Health:  a.evaluateHealth,
-	}
-	transports, err := a.prepareTransports(runtimeCtx, transportDeps)
+	transports, err := a.prepareTransports(runtimeCtx)
 	if err != nil {
 		return a.shutdownStartup(shutdownTrigger{cause: err}, err, transports)
 	}
@@ -107,15 +80,13 @@ func (a *App) Start(ctx context.Context) error {
 		return a.shutdownStartup(trigger, nil, transports)
 	}
 
-	components := a.startComponents(runtimeCtx, transports)
-	if trigger, ok := a.pendingShutdown(ctx); ok {
-		return a.shutdownRunning(trigger, transports, components)
+	components := a.startComponents(runtimeCtx)
+	trigger, ok := a.pendingShutdown(ctx)
+	if !ok {
+		a.transition(appStateRunning)
+		trigger = a.waitForShutdown(ctx, components.failures)
 	}
-	a.transition(appStateRunning)
-	a.ready.Store(true)
-
-	trigger := a.waitForShutdown(ctx, components.failures)
-	return a.shutdownRunning(trigger, transports, components)
+	return a.shutdownRunning(trigger, components)
 }
 
 // Stop requests graceful shutdown and waits for the Start call to finish it.
@@ -130,73 +101,54 @@ func (a *App) Start(ctx context.Context) error {
 // Report that shared result from one caller, not both.
 func (a *App) Stop(ctx context.Context) error {
 	if ctx == nil {
-		return fmt.Errorf("fw: stop context is nil")
+		return errors.New("fw: stop context is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	a.lifecycleMu.Lock()
-	switch a.state {
-	case appStateNew:
-		a.lifecycleMu.Unlock()
-		return fmt.Errorf("fw: application has not been started")
-	case appStateClosed, appStateAborted:
-		stopped := a.stopped
-		a.lifecycleMu.Unlock()
-		return a.waitForStopCompletion(ctx, stopped)
-	}
-
-	if !a.stopRequested && a.state != appStateStopping {
-		state := a.state
-		a.stopRequested = true
-		a.stopContext = ctx
-		close(a.stopCh)
-		if state == appStateStarting && a.runtimeCancel != nil {
-			a.runtimeCancel(errStopRequested)
-		}
-	}
-	stopped := a.stopped
-	a.lifecycleMu.Unlock()
-	return a.waitForStopCompletion(ctx, stopped)
-}
-
-func (a *App) waitForStopCompletion(ctx context.Context, stopped <-chan struct{}) error {
-	select {
-	case <-stopped:
-		a.lifecycleMu.Lock()
-		err := a.shutdownErr
-		a.lifecycleMu.Unlock()
+	if err := a.requestStop(ctx); err != nil {
 		return err
+	}
+	select {
+	case <-a.stopped:
+		return a.shutdownErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (a *App) beginStart() error {
+// requestStop makes the Start call shut down with ctx as its deadline, unless
+// it's already shutting down.
+func (a *App) requestStop(ctx context.Context) error {
 	a.lifecycleMu.Lock()
-	if a.state != appStateNew {
-		state := a.state
-		a.lifecycleMu.Unlock()
-		return fmt.Errorf("fw: application cannot start from %s state", state)
+	defer a.lifecycleMu.Unlock()
+	if a.state == appStateNew {
+		return errors.New("fw: application has not been started")
 	}
-	previous := a.state
-	a.state = appStateStarting
-	a.lifecycleMu.Unlock()
-
-	a.ready.Store(false)
-	a.logTransition(previous, appStateStarting)
+	if a.stopContext != nil || (a.state != appStateStarting && a.state != appStateRunning) {
+		return nil
+	}
+	a.stopContext = ctx
+	close(a.stopCh)
+	if a.state == appStateStarting {
+		a.runtimeCancel(errStopRequested) // interrupts Init and Prepare
+	}
 	return nil
 }
 
-func (a *App) installRuntimeCancel(cancel context.CancelCauseFunc) {
+func (a *App) beginStart(cancelRuntime context.CancelCauseFunc) error {
 	a.lifecycleMu.Lock()
-	a.runtimeCancel = cancel
-	stopRequested := a.stopRequested
-	a.lifecycleMu.Unlock()
-	if stopRequested {
-		cancel(errStopRequested)
+	state := a.state
+	if state == appStateNew {
+		a.state = appStateStarting
+		a.runtimeCancel = cancelRuntime
 	}
+	a.lifecycleMu.Unlock()
+	if state != appStateNew {
+		return fmt.Errorf("fw: application cannot start from %s state", state)
+	}
+	a.logTransition(appStateNew, appStateStarting)
+	return nil
 }
 
 func (a *App) transition(next appState) {
@@ -208,89 +160,70 @@ func (a *App) transition(next appState) {
 }
 
 func (a *App) logTransition(previous, next appState) {
-	if previous == next {
-		return
-	}
-	a.logger.Info("application state changed", "from", previous.String(), "to", next.String())
+	a.logger.Info("application state changed", "from", string(previous), "to", string(next))
+}
+
+// running reports whether startup has completed and shutdown hasn't begun.
+func (a *App) running() bool {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	return a.state == appStateRunning
 }
 
 type shutdownTrigger struct {
 	cause           error
-	shutdownContext context.Context
+	shutdownContext context.Context // nil unless Stop was called
 }
 
+// pendingShutdown reports whether Stop was called or parent has ended.
 func (a *App) pendingShutdown(parent context.Context) (shutdownTrigger, bool) {
 	select {
 	case <-a.stopCh:
-		a.lifecycleMu.Lock()
-		ctx := a.stopContext
-		a.lifecycleMu.Unlock()
-		return shutdownTrigger{cause: errStopRequested, shutdownContext: ctx}, true
+		return shutdownTrigger{cause: errStopRequested, shutdownContext: a.stopContext}, true
 	default:
-	}
-
-	select {
-	case <-parent.Done():
-		return shutdownTrigger{cause: context.Cause(parent)}, true
-	default:
-		return shutdownTrigger{}, false
+		cause := context.Cause(parent)
+		return shutdownTrigger{cause: cause}, cause != nil
 	}
 }
 
 func (a *App) waitForShutdown(parent context.Context, failures <-chan error) shutdownTrigger {
 	select {
 	case <-a.stopCh:
-		a.lifecycleMu.Lock()
-		ctx := a.stopContext
-		a.lifecycleMu.Unlock()
-		return shutdownTrigger{cause: errStopRequested, shutdownContext: ctx}
 	case <-parent.Done():
-		return shutdownTrigger{cause: context.Cause(parent)}
 	case err := <-failures:
 		return shutdownTrigger{cause: err}
 	}
+	trigger, _ := a.pendingShutdown(parent)
+	return trigger
 }
 
+// shutdownStartup ends a startup that failed or was interrupted. Runners have
+// not started yet. Prepared transports and modules whose Init was attempted
+// still get a chance to release partial startup work.
 func (a *App) shutdownStartup(trigger shutdownTrigger, startupErr error, transports []Transport) error {
-	a.transition(appStateStopping)
-	a.ready.Store(false)
-	a.health.close()
-	a.cancelRuntime(trigger.cause)
-
-	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
+	ctx, workCtx, cancel := a.beginShutdown(trigger)
 	defer cancel()
-	workCtx, cancelWork := a.shutdownWorkContext(ctx)
-	defer cancelWork()
 
-	// Runners have not started yet. Prepared transports and modules whose Init
-	// was attempted still get a chance to release partial startup work.
-	if err := a.stopTransports(workCtx, transports); err != nil {
-		return a.abortShutdown(errors.Join(startupErr, err))
+	err := a.stopTransports(workCtx, transports)
+	if err == nil {
+		err = a.health.wait(workCtx)
 	}
-	if err := a.health.wait(workCtx); err != nil {
-		return a.abortShutdown(errors.Join(startupErr, err))
+	if err == nil {
+		err = a.stopModules(workCtx, nil)
 	}
-	if err := a.stopModules(workCtx, nil); err != nil {
+	if err != nil {
 		return a.abortShutdown(errors.Join(startupErr, err))
 	}
 	return a.finish(ctx, startupErr)
 }
 
-func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, components *componentGroup) error {
-	a.transition(appStateStopping)
-	a.ready.Store(false)
-	a.health.close()
-	components.stopping.Store(true)
-
-	ctx, cancel := a.shutdownContext(trigger.shutdownContext)
+func (a *App) shutdownRunning(trigger shutdownTrigger, components *componentGroup) error {
+	ctx, workCtx, cancel := a.beginShutdown(trigger)
 	defer cancel()
-	workCtx, cancelWork := a.shutdownWorkContext(ctx)
-	defer cancelWork()
 
-	a.cancelRuntime(trigger.cause)
 	// Stop consumers completely before stopping any of their dependencies.
 	// Health checks call into modules and services, so they finish first too.
-	err := a.stopTransports(workCtx, transports)
+	err := a.stopTransports(workCtx, a.transports)
 	if err == nil {
 		err = waitForComponents(workCtx, components.transportsDone, "transports")
 	}
@@ -309,56 +242,29 @@ func (a *App) shutdownRunning(trigger shutdownTrigger, transports []Transport, c
 	return a.finish(ctx, components.failureError())
 }
 
-func (a *App) cancelRuntime(cause error) {
-	a.lifecycleMu.Lock()
-	cancel := a.runtimeCancel
-	a.lifecycleMu.Unlock()
-	if cancel != nil {
-		cancel(cause)
-	}
-}
+// beginShutdown cancels the runtime context and the health checks. It returns
+// the context that bounds the whole shutdown, and the one that bounds stopping:
+// when there are Finalizers, that one ends earlier, to leave time for them.
+func (a *App) beginShutdown(trigger shutdownTrigger) (ctx, workCtx context.Context, cancel func()) {
+	a.transition(appStateStopping)
+	a.health.close()
+	a.runtimeCancel(trigger.cause)
 
-func (a *App) shutdownContext(parent context.Context) (context.Context, context.CancelFunc) {
+	parent := trigger.shutdownContext
 	if parent == nil {
 		parent = context.Background()
 	}
-	return context.WithTimeout(parent, a.shutdownTimeout)
-}
-
-func (a *App) shutdownWorkContext(overall context.Context) (context.Context, context.CancelFunc) {
-	if !a.hasApplicationFinalizers() || a.finalizationTimeout <= 0 {
-		return overall, func() {}
+	ctx, cancelAll := context.WithTimeout(parent, a.shutdownTimeout)
+	if !slices.ContainsFunc(a.applicationServices, applicationService.finalizes) {
+		return ctx, ctx, cancelAll
 	}
-	deadline, ok := overall.Deadline()
-	if !ok {
-		return overall, func() {}
+	deadline, _ := ctx.Deadline()
+	reserve := min(a.finalizationTimeout, time.Until(deadline)/2)
+	workCtx, cancelWork := context.WithDeadline(ctx, deadline.Add(-reserve))
+	return ctx, workCtx, func() {
+		cancelWork()
+		cancelAll()
 	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return overall, func() {}
-	}
-
-	reserve := min(a.finalizationTimeout, remaining/2)
-	if reserve <= 0 {
-		return overall, func() {}
-	}
-	return context.WithDeadline(overall, deadline.Add(-reserve))
-}
-
-func (a *App) finalizationContext(overall context.Context) (context.Context, context.CancelFunc) {
-	if a.finalizationTimeout <= 0 {
-		return overall, func() {}
-	}
-	return context.WithTimeout(overall, a.finalizationTimeout)
-}
-
-func (a *App) hasApplicationFinalizers() bool {
-	for _, service := range a.preRegistered {
-		if _, ok := service.(Finalizer); ok {
-			return true
-		}
-	}
-	return false
 }
 
 func cancellationError(ctx context.Context, err error) bool {
@@ -370,51 +276,42 @@ func cancellationError(ctx context.Context, err error) bool {
 		errors.Is(err, context.Cause(ctx))
 }
 
-func (a *App) finish(ctx context.Context, shutdownErr error) error {
-	result := errors.Join(shutdownErr, a.closeResources())
+// finish closes everything once all work has stopped.
+func (a *App) finish(ctx context.Context, err error) error {
+	err = errors.Join(err, a.closeResources())
+	a.transition(appStateClosed)
 
-	a.lifecycleMu.Lock()
-	previous := a.state
-	a.state = appStateClosed
-	a.lifecycleMu.Unlock()
-	a.logTransition(previous, appStateClosed)
-
-	finalizeCtx, cancelFinalize := a.finalizationContext(ctx)
-	result = errors.Join(result, a.finalizeApplicationServices(finalizeCtx))
-	cancelFinalize()
-
-	a.completeShutdown(result)
-	return result
+	if a.finalizationTimeout > 0 { // setup refuses a negative one, but shutdown still runs
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.finalizationTimeout)
+		defer cancel()
+	}
+	return a.completeShutdown(errors.Join(err, a.finalizeApplicationServices(ctx)))
 }
 
+// abortShutdown leaves everything open, because something may still use it.
 func (a *App) abortShutdown(err error) error {
-	err = errors.Join(ErrShutdownIncomplete, err)
 	a.transition(appStateAborted)
-	a.completeShutdown(err)
+	return a.completeShutdown(errors.Join(ErrShutdownIncomplete, err))
+}
+
+// completeShutdown hands the result of Start to every Stop call.
+func (a *App) completeShutdown(err error) error {
+	a.shutdownErr = err
+	close(a.stopped)
 	return err
 }
 
-func (a *App) completeShutdown(err error) {
-	a.lifecycleMu.Lock()
-	a.shutdownErr = err
-	a.stopContext = nil
-	a.runtimeCancel = nil
-	close(a.stopped)
-	a.lifecycleMu.Unlock()
-}
-
 func (a *App) stopModules(ctx context.Context, runners map[ModuleName]<-chan struct{}) error {
-	for i := len(a.initializedModules) - 1; i >= 0; i-- {
-		module := a.initializedModules[i]
-		stopper, ok := module.(Stopper)
-		if ok {
-			name := module.Name()
+	for _, module := range slices.Backward(a.initializedModules) {
+		name := module.Name()
+		if stopper, ok := module.(Stopper); ok {
 			a.logger.Info("stopping module", "module", name)
 			if err := a.call("module", string(name), "Stop", func() error { return stopper.Stop(ctx) }); err != nil {
 				return fmt.Errorf("fw: stop module %q: %w", name, err)
 			}
 		}
-		if err := waitForComponents(ctx, runners[module.Name()], fmt.Sprintf("module runner %q", module.Name())); err != nil {
+		if err := waitForComponents(ctx, runners[name], fmt.Sprintf("module runner %q", name)); err != nil {
 			return err
 		}
 	}
@@ -422,18 +319,15 @@ func (a *App) stopModules(ctx context.Context, runners map[ModuleName]<-chan str
 }
 
 func (a *App) stopApplicationServices(ctx context.Context, runners map[string]<-chan struct{}) error {
-	for i := len(a.preRegistered) - 1; i >= 0; i-- {
-		service := a.preRegistered[i]
-		_, finalizer := service.(Finalizer)
-		stopper, ok := service.(Stopper)
-		if ok && !finalizer {
-			name := service.Name()
+	for _, service := range slices.Backward(a.applicationServices) {
+		name := service.Name()
+		if stopper, ok := service.Service.(Stopper); ok && !service.finalizes() {
 			a.logger.Info("stopping service", "service", name)
 			if err := a.call("service", name, "Stop", func() error { return stopper.Stop(ctx) }); err != nil {
 				return fmt.Errorf("fw: stop application service %q: %w", name, err)
 			}
 		}
-		if err := waitForComponents(ctx, runners[service.Name()], fmt.Sprintf("application service runner %q", service.Name())); err != nil {
+		if err := waitForComponents(ctx, runners[name], fmt.Sprintf("application service runner %q", name)); err != nil {
 			return err
 		}
 	}
@@ -458,22 +352,27 @@ func waitForComponents(ctx context.Context, done <-chan struct{}, name string) e
 	}
 }
 
-func (a *App) prepareTransports(ctx context.Context, deps TransportDeps) ([]Transport, error) {
-	prepared := make([]Transport, 0, len(a.transports))
-	for _, transport := range a.transports {
+// prepareTransports returns the transports that it prepared, also when a later
+// one fails.
+func (a *App) prepareTransports(ctx context.Context) ([]Transport, error) {
+	deps := TransportDeps{
+		Modules: slices.Clone(a.modules),
+		Logger:  a.logger,
+		Health:  a.evaluateHealth,
+	}
+	for i, transport := range a.transports {
 		name := transport.Name()
 		a.logger.Info("preparing transport", "transport", name)
 		if err := a.call("transport", name, "Prepare", func() error { return transport.Prepare(ctx, deps) }); err != nil {
-			return prepared, fmt.Errorf("fw: prepare transport %q: %w", name, err)
+			return a.transports[:i], fmt.Errorf("fw: prepare transport %q: %w", name, err)
 		}
-		prepared = append(prepared, transport)
 	}
-	return prepared, nil
+	return a.transports, nil
 }
 
+// componentGroup tracks the running transports and Runners.
 type componentGroup struct {
-	failures chan error
-	stopping atomic.Bool
+	failures chan error // has room for one from each component
 
 	mu             sync.Mutex
 	failureErrors  []error
@@ -482,95 +381,66 @@ type componentGroup struct {
 	transportsDone chan struct{}
 }
 
-func newComponentGroup(capacity int) *componentGroup {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return &componentGroup{
-		failures:       make(chan error, capacity),
+func (a *App) startComponents(ctx context.Context) *componentGroup {
+	components := &componentGroup{
+		failures:       make(chan error, len(a.transports)+len(a.modules)+len(a.applicationServices)),
 		moduleDone:     make(map[ModuleName]<-chan struct{}),
 		serviceDone:    make(map[string]<-chan struct{}),
 		transportsDone: make(chan struct{}),
 	}
-}
 
-func (a *App) startComponents(ctx context.Context, transports []Transport) *componentGroup {
-	components := newComponentGroup(len(a.registeredModules) + len(a.preRegistered) + len(transports))
-
-	var transportWG sync.WaitGroup
-	for _, transport := range transports {
-		transportWG.Add(1)
-		go func() {
-			defer transportWG.Done()
+	var transports sync.WaitGroup
+	for _, transport := range a.transports {
+		transports.Go(func() {
 			name := transport.Name()
 			a.logger.Info("starting transport", "transport", name)
 			err := a.call("transport", name, "Run", func() error { return transport.Run(ctx) })
-			components.recordTransportResult(ctx, name, err)
-		}()
-	}
-
-	for _, module := range a.registeredModules {
-		runner, ok := module.(Runner)
-		if !ok {
-			continue
-		}
-		name := module.Name()
-		components.moduleDone[name] = components.startRunner(ctx, "module", string(name), func() error {
-			return a.call("module", string(name), "Run", func() error { return runner.Run(ctx) })
+			components.recordEnd(ctx, name+" transport", err)
 		})
 	}
-	for _, service := range a.preRegistered {
-		runner, ok := service.(Runner)
-		if !ok {
-			continue
-		}
-		name := service.Name()
-		components.serviceDone[name] = components.startRunner(ctx, "application service", name, func() error {
-			return a.call("service", name, "Run", func() error { return runner.Run(ctx) })
-		})
-	}
-
-	if len(transports) == 0 {
+	go func() {
+		transports.Wait()
 		close(components.transportsDone)
-	} else {
-		go func() {
-			transportWG.Wait()
-			close(components.transportsDone)
-		}()
+	}()
+
+	for _, module := range a.modules {
+		if runner, ok := module.(Runner); ok {
+			name := module.Name()
+			components.moduleDone[name] = components.startRunner(ctx, fmt.Sprintf("module runner %q", name), func() error {
+				return a.call("module", string(name), "Run", func() error { return runner.Run(ctx) })
+			})
+		}
+	}
+	for _, service := range a.applicationServices {
+		if runner, ok := service.Service.(Runner); ok {
+			name := service.Name()
+			components.serviceDone[name] = components.startRunner(ctx, fmt.Sprintf("application service runner %q", name), func() error {
+				return a.call("service", name, "Run", func() error { return runner.Run(ctx) })
+			})
+		}
 	}
 	return components
 }
 
-func (g *componentGroup) startRunner(ctx context.Context, kind, name string, run func() error) <-chan struct{} {
+func (g *componentGroup) startRunner(ctx context.Context, name string, run func() error) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := run()
-		if context.Cause(ctx) != nil && (err == nil || cancellationError(ctx, err)) {
-			return
-		}
-		if err == nil {
-			err = errors.New("stopped unexpectedly")
-		}
-		g.recordFailure(fmt.Errorf("fw: %s runner %q: %w", kind, name, err))
+		g.recordEnd(ctx, name, run())
 	}()
 	return done
 }
 
-func (g *componentGroup) recordTransportResult(ctx context.Context, name string, err error) {
-	if g.stopping.Load() && (err == nil || cancellationError(ctx, err)) {
-		return
-	}
-	if context.Cause(ctx) != nil && (err == nil || cancellationError(ctx, err)) {
+// recordEnd records a component that returned from Run. That's a failure,
+// unless the application is stopping.
+func (g *componentGroup) recordEnd(ctx context.Context, name string, err error) {
+	if ctx.Err() != nil && (err == nil || cancellationError(ctx, err)) {
 		return
 	}
 	if err == nil {
 		err = errors.New("stopped unexpectedly")
 	}
-	g.recordFailure(fmt.Errorf("fw: %s transport: %w", name, err))
-}
-
-func (g *componentGroup) recordFailure(err error) {
+	err = fmt.Errorf("fw: %s: %w", name, err)
 	g.mu.Lock()
 	g.failureErrors = append(g.failureErrors, err)
 	g.mu.Unlock()
@@ -579,35 +449,22 @@ func (g *componentGroup) recordFailure(err error) {
 
 func (g *componentGroup) failureError() error {
 	g.mu.Lock()
-	errs := append([]error(nil), g.failureErrors...)
-	g.mu.Unlock()
-	return errors.Join(errs...)
+	defer g.mu.Unlock()
+	return errors.Join(g.failureErrors...)
 }
 
 func (a *App) stopTransports(ctx context.Context, transports []Transport) error {
-	if len(transports) == 0 {
-		return nil
-	}
-
-	errorsCh := make(chan error, len(transports))
+	errs := make([]error, len(transports))
 	var stops sync.WaitGroup
-	stops.Add(len(transports))
-	for _, transport := range transports {
-		go func() {
-			defer stops.Done()
+	for i, transport := range transports {
+		stops.Go(func() {
 			name := transport.Name()
 			a.logger.Info("stopping transport", "transport", name)
 			if err := a.call("transport", name, "Stop", func() error { return transport.Stop(ctx) }); err != nil {
-				errorsCh <- fmt.Errorf("fw: stop transport %q: %w", name, err)
+				errs[i] = fmt.Errorf("fw: stop transport %q: %w", name, err)
 			}
-		}()
+		})
 	}
 	stops.Wait()
-	close(errorsCh)
-
-	var stopErrors []error
-	for err := range errorsCh {
-		stopErrors = append(stopErrors, err)
-	}
-	return errors.Join(stopErrors...)
+	return errors.Join(errs...)
 }

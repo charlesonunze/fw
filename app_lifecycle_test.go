@@ -77,7 +77,7 @@ func TestStartClosesResourcesAfterModuleInitFailure(t *testing.T) {
 	app.RegisterModules(initialized, failing, pending)
 
 	err := app.Start(context.Background())
-	if err == nil || !strings.Contains(err.Error(), `failed to initialize module "auth"`) {
+	if err == nil || !strings.Contains(err.Error(), `fw: initialize module "auth": broken wiring`) {
 		t.Fatalf("Start() error = %v, want auth initialization error", err)
 	}
 	want := []string{
@@ -114,7 +114,7 @@ func TestStartClosesResourcesAfterModuleRegistrationFailure(t *testing.T) {
 	app.RegisterModules(registered, failing, skipped)
 
 	err := app.Start(context.Background())
-	if err == nil || !strings.Contains(err.Error(), `failed to register module "auth"`) {
+	if err == nil || !strings.Contains(err.Error(), `fw: register module "auth": duplicate service`) {
 		t.Fatalf("Start() error = %v, want auth registration error", err)
 	}
 

@@ -25,7 +25,6 @@ func TestDefaultLoggerWritesInfoJSONToStdout(t *testing.T) {
 	})
 
 	app := New(Config{})
-	app.ensureLogger()
 	app.logger.Debug("filtered")
 	app.logger.With("module", "user").Info("started")
 

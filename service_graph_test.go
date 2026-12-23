@@ -200,7 +200,7 @@ func TestOrderApplicationServices(t *testing.T) {
 			if err := app.setup(); err != nil {
 				t.Fatalf("setup() error = %v", err)
 			}
-			got := serviceNames(app.preRegistered)
+			got := serviceNames(app.applicationServices)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("service order = %v, want %v", got, test.want)
 			}
@@ -221,12 +221,12 @@ func TestOrderApplicationServicesRandomDAGs(t *testing.T) {
 			}
 		}
 		fixture := newServiceOrderingFixture(edges, rng.Perm(n))
-		got, err := orderApplicationServices(fixture.services, fixture.dependencies, fixture.registry)
+		got, err := orderApplicationServices(fixture.services, fixture.registry)
 		if err != nil {
 			t.Fatalf("graph %d: orderApplicationServices() error = %v", iteration, err)
 		}
-		if !slices.Equal(got, fixture.want) {
-			t.Fatalf("graph %d: order = %v, want %v", iteration, serviceNames(got), serviceNames(fixture.want))
+		if got := serviceNames(got); !slices.Equal(got, fixture.want) {
+			t.Fatalf("graph %d: order = %v, want %v", iteration, got, fixture.want)
 		}
 	}
 }
@@ -281,7 +281,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 			t.Fatalf("setup() error = %v", err)
 		}
 		want := []string{"observability", "audit"}
-		if got := serviceNames(app.preRegistered); !reflect.DeepEqual(got, want) {
+		if got := serviceNames(app.applicationServices); !reflect.DeepEqual(got, want) {
 			t.Fatalf("service order = %v, want %v", got, want)
 		}
 	})
@@ -491,7 +491,7 @@ func registerGraphService(
 	}
 }
 
-func serviceNames(services []Service) []string {
+func serviceNames(services []applicationService) []string {
 	names := make([]string, len(services))
 	for index, service := range services {
 		names[index] = service.Name()

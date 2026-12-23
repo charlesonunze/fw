@@ -93,6 +93,7 @@ func (r *healthRun) snapshot() map[healthComponent]error {
 // from an earlier evaluation is never started twice, so a check that ignores
 // cancellation holds at most one goroutine.
 type healthEvaluator struct {
+	logger   *slog.Logger
 	cacheTTL time.Duration
 
 	// ctx is cancelled when shutdown begins, which cancels checks in flight.
@@ -110,9 +111,10 @@ type healthEvaluator struct {
 	states  map[healthComponent]componentHealthState
 }
 
-func newHealthEvaluator() *healthEvaluator {
+func newHealthEvaluator(logger *slog.Logger) *healthEvaluator {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &healthEvaluator{
+		logger:   logger,
 		cacheTTL: healthCacheTTL,
 		ctx:      ctx,
 		cancel:   cancel,
@@ -127,7 +129,7 @@ func (a *App) evaluateHealth(ctx context.Context) HealthReport {
 		return a.healthReport(checks, nil, false)
 	}
 
-	run := a.health.acquire(checks, a.logger)
+	run := a.health.acquire(checks)
 	select {
 	case <-run.requiredDone:
 	case <-ctx.Done():
@@ -138,19 +140,17 @@ func (a *App) evaluateHealth(ctx context.Context) HealthReport {
 }
 
 func (a *App) healthChecks() []healthCheck {
-	checks := make([]healthCheck, 0, len(a.modules)+len(a.preRegistered))
+	checks := make([]healthCheck, 0, len(a.modules)+len(a.applicationServices))
 	for _, module := range a.modules {
 		checks = append(checks, healthCheck{
 			component: healthComponent{kind: moduleHealthKind, name: string(module.Name())},
 			check:     module.Health,
 		})
 	}
-	for _, service := range a.preRegistered {
-		name := service.Name()
-		_, optional := a.optionalReadiness[name]
+	for _, service := range a.applicationServices {
 		checks = append(checks, healthCheck{
-			component: healthComponent{kind: serviceHealthKind, name: name},
-			optional:  optional,
+			component: healthComponent{kind: serviceHealthKind, name: service.Name()},
+			optional:  service.optional,
 			check:     service.Health,
 		})
 	}
@@ -162,9 +162,9 @@ func (a *App) healthChecks() []healthCheck {
 // waiting before every required check had a result.
 func (a *App) healthReport(checks []healthCheck, results map[healthComponent]error, requiredComplete bool) HealthReport {
 	report := HealthReport{
-		Healthy:  requiredComplete && a.ready.Load(),
+		Healthy:  requiredComplete && a.running(),
 		Modules:  make(map[string]bool, len(a.modules)),
-		Services: make(map[string]bool, len(a.preRegistered)),
+		Services: make(map[string]bool, len(a.applicationServices)),
 	}
 	for _, check := range checks {
 		err, ok := results[check.component]
@@ -211,7 +211,7 @@ func waitForOptionalHealth(ctx context.Context, run *healthRun) {
 
 // acquire returns the evaluation that answers a caller: a recently completed
 // one, the one in flight, or a new one.
-func (e *healthEvaluator) acquire(checks []healthCheck, logger *slog.Logger) *healthRun {
+func (e *healthEvaluator) acquire(checks []healthCheck) *healthRun {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.last != nil && (e.closed || time.Since(e.last.completedAt) < e.cacheTTL) {
@@ -229,13 +229,13 @@ func (e *healthEvaluator) acquire(checks []healthCheck, logger *slog.Logger) *he
 		return run
 	}
 	e.current = run
-	e.start(run, checks, logger)
+	e.start(run, checks)
 	return run
 }
 
 // start launches the checks of run and the goroutine that collects their
 // results. The caller must hold e.mu.
-func (e *healthEvaluator) start(run *healthRun, checks []healthCheck, logger *slog.Logger) {
+func (e *healthEvaluator) start(run *healthRun, checks []healthCheck) {
 	results := make(chan healthResult, len(checks))
 	pending := make(map[healthComponent]bool, len(checks)) // value reports an optional check
 	for _, check := range checks {
@@ -255,7 +255,7 @@ func (e *healthEvaluator) start(run *healthRun, checks []healthCheck, logger *sl
 		go e.runCheck(check, deadline, results)
 	}
 	e.workers.Add(1)
-	go e.collect(run, checks, pending, results, logger)
+	go e.collect(run, checks, pending, results)
 }
 
 func (e *healthEvaluator) runCheck(check healthCheck, deadline time.Time, results chan<- healthResult) {
@@ -279,7 +279,6 @@ func (e *healthEvaluator) collect(
 	checks []healthCheck,
 	pending map[healthComponent]bool,
 	results <-chan healthResult,
-	logger *slog.Logger,
 ) {
 	defer e.workers.Done()
 	var requiredPending, optionalPending int
@@ -309,7 +308,7 @@ func (e *healthEvaluator) collect(
 			return
 		}
 		requiredRecorded = true
-		e.recordResults(logger, run, checks, false)
+		e.recordResults(run, checks, false)
 		close(run.requiredDone)
 	}
 
@@ -337,7 +336,7 @@ func (e *healthEvaluator) collect(
 		}
 		recordRequired()
 	}
-	e.recordResults(logger, run, checks, true)
+	e.recordResults(run, checks, true)
 
 	e.mu.Lock()
 	run.completedAt = time.Now()
@@ -351,14 +350,14 @@ func (e *healthEvaluator) collect(
 
 // recordResults logs health transitions for the required or optional checks
 // of run. Results of an evaluation cancelled by shutdown are not recorded.
-func (e *healthEvaluator) recordResults(logger *slog.Logger, run *healthRun, checks []healthCheck, optional bool) {
+func (e *healthEvaluator) recordResults(run *healthRun, checks []healthCheck, optional bool) {
 	if e.ctx.Err() != nil {
 		return
 	}
 	results := run.snapshot()
 	for _, check := range checks {
 		if check.optional == optional {
-			e.record(logger, check.component.kind, check.component.name, results[check.component])
+			e.record(check.component.kind, check.component.name, results[check.component])
 		}
 	}
 }
@@ -391,7 +390,7 @@ func checkHealth(ctx context.Context, check func(context.Context) error) error {
 	return ctx.Err()
 }
 
-func (e *healthEvaluator) record(logger *slog.Logger, kind, name string, healthErr error) {
+func (e *healthEvaluator) record(kind, name string, healthErr error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -409,11 +408,11 @@ func (e *healthEvaluator) record(logger *slog.Logger, kind, name string, healthE
 	}
 	switch {
 	case healthErr != nil && (!observed || previous.errorMessage == ""):
-		logger.Warn(kind+" became unhealthy", attrs...)
+		e.logger.Warn(kind+" became unhealthy", attrs...)
 	case healthErr != nil && previous.errorMessage != current.errorMessage:
-		logger.Warn(kind+" health error changed", attrs...)
+		e.logger.Warn(kind+" health error changed", attrs...)
 	case healthErr == nil && observed && previous.errorMessage != "":
-		logger.Info(kind+" recovered", kind, name)
+		e.logger.Info(kind+" recovered", kind, name)
 	}
 
 	e.states[component] = current

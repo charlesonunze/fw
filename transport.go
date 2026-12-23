@@ -3,7 +3,6 @@ package fw
 import (
 	"context"
 	"log/slog"
-	"reflect"
 	"time"
 )
 
@@ -33,17 +32,4 @@ type Transport interface {
 	Prepare(ctx context.Context, deps TransportDeps) error
 	Run(ctx context.Context) error
 	Stop(ctx context.Context) error
-}
-
-func isNilTransport(transport Transport) bool {
-	if transport == nil {
-		return true
-	}
-	value := reflect.ValueOf(transport)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
 }

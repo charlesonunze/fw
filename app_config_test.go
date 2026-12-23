@@ -38,8 +38,8 @@ func TestNewAppliesConfigAndCopiesTransports(t *testing.T) {
 func TestNewAppliesDefaults(t *testing.T) {
 	app := New(Config{})
 
-	if app.logger != nil {
-		t.Fatal("New() eagerly created the default logger")
+	if app.logger == nil {
+		t.Fatal("New() left out the default logger")
 	}
 	if app.shutdownTimeout != defaultShutdownTimeout {
 		t.Fatalf("New() shutdown timeout = %s, want default %s", app.shutdownTimeout, defaultShutdownTimeout)

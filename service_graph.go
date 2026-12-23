@@ -3,21 +3,13 @@ package fw
 import (
 	"container/heap"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 )
 
-func orderApplicationServices(
-	services []Service,
-	dependenciesByName map[string][]reflect.Type,
-	registry *ServiceRegistry,
-) ([]Service, error) {
-	if len(services) == 0 {
-		return nil, nil
-	}
-
-	byName := make(map[string]Service, len(services))
+// orderApplicationServices puts each service after those it depends on.
+func orderApplicationServices(services []applicationService, registry *ServiceRegistry) ([]applicationService, error) {
+	byName := make(map[string]applicationService, len(services))
 	registrationIndex := make(map[string]int, len(services))
 	for index, service := range services {
 		name := service.Name()
@@ -28,27 +20,27 @@ func orderApplicationServices(
 	dependencies := make(map[string][]string, len(services))
 	for _, service := range services {
 		name := service.Name()
-		seen := make(map[string]struct{}, len(dependenciesByName[name]))
-		for _, target := range dependenciesByName[name] {
+		seen := make(map[string]struct{}, len(service.dependencies))
+		for _, target := range service.dependencies {
 			provider, ok := registry.providerFor(target)
 			if !ok || provider.owner != "" {
 				return nil, fmt.Errorf(
-					"fw: application service %q depends on unregistered provider type %v",
+					"application service %q depends on unregistered provider type %v",
 					name,
 					target,
 				)
 			}
 			if provider.name == name {
 				return nil, fmt.Errorf(
-					"fw: application service %q depends on itself through provider type %v",
+					"application service %q depends on itself through provider type %v",
 					name,
 					target,
 				)
 			}
-			if _, finalizer := service.(Finalizer); finalizer {
+			if service.finalizes() {
 				if _, dependencyFinalizer := provider.service.(Finalizer); !dependencyFinalizer {
 					return nil, fmt.Errorf(
-						"fw: finalizer application service %q depends on non-finalizer service %q through provider type %v",
+						"finalizer application service %q depends on non-finalizer service %q through provider type %v",
 						name,
 						provider.name,
 						target,
@@ -83,7 +75,7 @@ func orderApplicationServices(
 			start := slices.Index(stack, name)
 			cycle := append(append([]string(nil), stack[start:]...), name)
 			return fmt.Errorf(
-				"fw: application service dependency cycle: %s",
+				"application service dependency cycle: %s",
 				strings.Join(cycle, " -> "),
 			)
 		}
@@ -122,7 +114,7 @@ func orderApplicationServices(
 	}
 
 	available := serviceHeap{
-		services:  make([]Service, 0, len(services)),
+		services:  make([]applicationService, 0, len(services)),
 		positions: registrationIndex,
 	}
 	for _, service := range services {
@@ -131,9 +123,9 @@ func orderApplicationServices(
 		}
 	}
 	heap.Init(&available)
-	ordered := make([]Service, 0, len(services))
+	ordered := make([]applicationService, 0, len(services))
 	for available.Len() > 0 {
-		service := heap.Pop(&available).(Service)
+		service := heap.Pop(&available).(applicationService)
 		ordered = append(ordered, service)
 		for _, dependent := range dependents[service.Name()] {
 			indegree[dependent]--
@@ -147,7 +139,7 @@ func orderApplicationServices(
 
 // serviceHeap chooses the earliest registered service among eligible services.
 type serviceHeap struct {
-	services  []Service
+	services  []applicationService
 	positions map[string]int
 }
 
@@ -162,13 +154,13 @@ func (h serviceHeap) Swap(i, j int) {
 }
 
 func (h *serviceHeap) Push(value any) {
-	h.services = append(h.services, value.(Service))
+	h.services = append(h.services, value.(applicationService))
 }
 
 func (h *serviceHeap) Pop() any {
 	last := len(h.services) - 1
 	service := h.services[last]
-	h.services[last] = nil
+	h.services[last] = applicationService{}
 	h.services = h.services[:last]
 	return service
 }

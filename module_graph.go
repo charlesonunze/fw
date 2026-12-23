@@ -2,7 +2,6 @@ package fw
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -10,15 +9,15 @@ import (
 func orderModules(modules []Module) ([]Module, map[ModuleName][]ModuleName, error) {
 	byName := make(map[ModuleName]Module, len(modules))
 	for index, module := range modules {
-		if isNilModule(module) {
-			return nil, nil, fmt.Errorf("fw: module %d is nil", index)
+		if isNil(module) {
+			return nil, nil, fmt.Errorf("module %d is nil", index)
 		}
 		name := module.Name()
 		if strings.TrimSpace(string(name)) == "" {
-			return nil, nil, fmt.Errorf("fw: module %d has an empty name", index)
+			return nil, nil, fmt.Errorf("module %d has an empty name", index)
 		}
 		if _, exists := byName[name]; exists {
-			return nil, nil, fmt.Errorf("fw: module name %q is registered more than once", name)
+			return nil, nil, fmt.Errorf("module name %q is registered more than once", name)
 		}
 		byName[name] = module
 	}
@@ -36,13 +35,13 @@ func orderModules(modules []Module) ([]Module, map[ModuleName][]ModuleName, erro
 		slices.Sort(imports)
 		for index, imported := range imports {
 			if strings.TrimSpace(string(imported)) == "" {
-				return nil, nil, fmt.Errorf("fw: module %q imports an empty module name", name)
+				return nil, nil, fmt.Errorf("module %q imports an empty module name", name)
 			}
 			if index > 0 && imports[index-1] == imported {
-				return nil, nil, fmt.Errorf("fw: module %q imports module %q more than once", name, imported)
+				return nil, nil, fmt.Errorf("module %q imports module %q more than once", name, imported)
 			}
 			if _, exists := byName[imported]; !exists {
-				return nil, nil, fmt.Errorf("fw: module %q imports unregistered module %q", name, imported)
+				return nil, nil, fmt.Errorf("module %q imports unregistered module %q", name, imported)
 			}
 		}
 		importsByName[name] = imports
@@ -69,7 +68,7 @@ func orderModules(modules []Module) ([]Module, map[ModuleName][]ModuleName, erro
 			for index, item := range cycle {
 				parts[index] = string(item)
 			}
-			return fmt.Errorf("fw: module dependency cycle: %s", strings.Join(parts, " -> "))
+			return fmt.Errorf("module dependency cycle: %s", strings.Join(parts, " -> "))
 		}
 
 		states[name] = visiting
@@ -91,17 +90,4 @@ func orderModules(modules []Module) ([]Module, map[ModuleName][]ModuleName, erro
 		}
 	}
 	return ordered, importsByName, nil
-}
-
-func isNilModule(module Module) bool {
-	if module == nil {
-		return true
-	}
-	value := reflect.ValueOf(module)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
 }

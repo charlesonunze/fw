@@ -102,8 +102,8 @@ func TestShutdownAbortsUnfinishedWork(t *testing.T) {
 						t.Errorf("concurrent Stop() error = %v, want the original result %v", err, startErr)
 					}
 				}
-				if app.state != appStateAborted || app.evaluateHealth(t.Context()).Healthy {
-					t.Errorf("aborted app state = %s, ready = %t", app.state, app.ready.Load())
+				if ready := app.evaluateHealth(t.Context()).Healthy; app.state != appStateAborted || ready {
+					t.Errorf("aborted app state = %s, ready = %t", app.state, ready)
 				}
 				assertNoShutdownCleanup(t, recorder.snapshot())
 				if eventIndex(recorder.snapshot(), "log shutdown incomplete") >= 0 {

@@ -298,8 +298,8 @@ func TestAppRegisterServiceReturnsErrorsImmediately(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already registered") {
 		t.Fatalf("duplicate RegisterService() error = %v, want duplicate error", err)
 	}
-	if len(app.preRegistered) != 1 {
-		t.Fatalf("owned application services = %d, want 1", len(app.preRegistered))
+	if len(app.applicationServices) != 1 {
+		t.Fatalf("owned application services = %d, want 1", len(app.applicationServices))
 	}
 	publisher, err := GetService[registryPublisher](app.services)
 	if err != nil || publisher != first {
@@ -331,8 +331,8 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "configured more than once") {
 			t.Fatalf("RegisterService() error = %v, want duplicate readiness error", err)
 		}
-		if len(app.preRegistered) != 0 {
-			t.Fatalf("owned application services = %d, want 0", len(app.preRegistered))
+		if len(app.applicationServices) != 0 {
+			t.Fatalf("owned application services = %d, want 0", len(app.applicationServices))
 		}
 	})
 
@@ -342,7 +342,7 @@ func TestOptionalReadinessOptionValidation(t *testing.T) {
 		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 			t.Fatalf("RegisterService() error = %v", err)
 		}
-		if _, optional := app.optionalReadiness[service.Name()]; !optional {
+		if !app.applicationServices[0].optional {
 			t.Fatal("optional readiness metadata was not recorded")
 		}
 	})

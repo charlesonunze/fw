@@ -56,17 +56,17 @@ func BenchmarkServiceOrdering(b *testing.B) {
 					registration = rng.Perm(n)
 				}
 				fixture := newServiceOrderingFixture(edges, registration)
-				var got []Service
+				var got []applicationService
 				var err error
 				b.ReportAllocs()
 				for b.Loop() {
-					got, err = orderApplicationServices(fixture.services, fixture.dependencies, fixture.registry)
+					got, err = orderApplicationServices(fixture.services, fixture.registry)
 					if err != nil {
 						b.Fatal(err)
 					}
 				}
-				if !slices.Equal(got, fixture.want) {
-					b.Fatalf("order = %v, want %v", serviceNames(got), serviceNames(fixture.want))
+				if got := serviceNames(got); !slices.Equal(got, fixture.want) {
+					b.Fatalf("order = %v, want %v", got, fixture.want)
 				}
 			})
 		}
@@ -74,28 +74,24 @@ func BenchmarkServiceOrdering(b *testing.B) {
 }
 
 type serviceOrderingFixture struct {
-	services     []Service
-	dependencies map[string][]reflect.Type
-	registry     *ServiceRegistry
-	want         []Service
+	services []applicationService
+	registry *ServiceRegistry
+	want     []string
 }
 
 func newServiceOrderingFixture(edges [][]int, registration []int) serviceOrderingFixture {
-	fixture := serviceOrderingFixture{
-		dependencies: make(map[string][]reflect.Type),
-		registry:     NewServiceRegistry(),
-	}
-	services := make([]Service, len(edges))
+	fixture := serviceOrderingFixture{registry: NewServiceRegistry()}
+	services := make([]applicationService, len(edges))
 	keys := make([]reflect.Type, len(edges))
 	for i := range edges {
-		services[i] = &graphService{name: fmt.Sprintf("service-%04d", i)}
+		services[i] = applicationService{Service: &graphService{name: fmt.Sprintf("service-%04d", i)}}
 		// Synthetic keys isolate graph ordering from public interface registration.
 		keys[i] = reflect.ArrayOf(i+1, reflect.TypeFor[byte]())
-		fixture.registry.state.providers[keys[i]] = []serviceProvider{{name: services[i].Name(), service: services[i]}}
+		fixture.registry.state.providers[keys[i]] = []serviceProvider{{name: services[i].Name(), service: services[i].Service}}
 	}
 	for i, dependencies := range edges {
 		for _, dependency := range dependencies {
-			fixture.dependencies[services[i].Name()] = append(fixture.dependencies[services[i].Name()], keys[dependency])
+			services[i].dependencies = append(services[i].dependencies, keys[dependency])
 		}
 	}
 	for _, i := range registration {
@@ -110,7 +106,7 @@ func newServiceOrderingFixture(edges [][]int, registration []int) serviceOrderin
 			if done[i] || slices.ContainsFunc(edges[i], func(dependency int) bool { return !done[dependency] }) {
 				continue
 			}
-			fixture.want = append(fixture.want, services[i])
+			fixture.want = append(fixture.want, services[i].Name())
 			done[i], found = true, true
 			break
 		}

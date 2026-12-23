@@ -109,6 +109,7 @@ func TestHealthSanitizesErrorsAndLogsTransitions(t *testing.T) {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
 	app.RegisterModules(module)
+	markRunning(app)
 
 	if initial := app.evaluateHealth(context.Background()); !initial.Healthy {
 		t.Fatal("initial health report is degraded")
@@ -162,6 +163,7 @@ func TestHealthTransitionTrackingIsConcurrent(t *testing.T) {
 	module := &healthTestModule{healthErr: errors.New("database unavailable")}
 	app := New(Config{Logger: slog.New(logger)})
 	app.RegisterModules(module)
+	markRunning(app)
 
 	const checks = 100
 	var unhealthy atomic.Int64
@@ -198,6 +200,7 @@ func TestOptionalReadinessDegradesWithoutBlockingReadiness(t *testing.T) {
 	if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 		t.Fatalf("RegisterService() error = %v", err)
 	}
+	markRunning(app)
 
 	report := app.evaluateHealth(context.Background())
 	if !report.Healthy || !report.Degraded || report.Services[service.Name()] {
@@ -234,6 +237,7 @@ func TestHealthChecksRunConcurrently(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		markRunning(app)
 
 		start := time.Now()
 		if report := app.evaluateHealth(t.Context()); !report.Healthy || report.Degraded {
@@ -279,6 +283,7 @@ func TestOptionalChecksRunAlongsideRequiredChecks(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				markRunning(app)
 
 				start := time.Now()
 				report := app.evaluateHealth(t.Context())
@@ -325,6 +330,7 @@ func TestHealthOptionalBudgetLeavesTimeForResponse(t *testing.T) {
 				if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 					t.Fatal(err)
 				}
+				markRunning(app)
 				ctx, cancel := context.WithTimeout(t.Context(), tt.callerTimeout)
 				defer cancel()
 
@@ -356,6 +362,7 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 			checked.Add(1)
 			return nil
 		}})
+		markRunning(app)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
@@ -382,6 +389,7 @@ func TestHealthCallerCancellationRecordsNoTransition(t *testing.T) {
 					return ctx.Err()
 				}
 			}})
+			markRunning(app)
 			ctx, cancel := context.WithCancel(t.Context())
 			reports := make(chan HealthReport, 1)
 			go func() { reports <- app.evaluateHealth(ctx) }()
@@ -425,6 +433,7 @@ func TestHealthRequiredTimeoutAffectsOnlyThatCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		markRunning(app)
 		start := time.Now()
 		report := app.evaluateHealth(t.Context())
 		if report.Healthy || report.Degraded || report.Modules["health"] ||
@@ -452,6 +461,7 @@ func TestHealthOptionalTimeoutLogsOnlyTransitions(t *testing.T) {
 		if err := app.RegisterService(service, OptionalReadiness()); err != nil {
 			t.Fatal(err)
 		}
+		markRunning(app)
 		for range 2 {
 			app.evaluateHealth(t.Context())
 		}
@@ -515,6 +525,7 @@ func TestConcurrentProbesShareOneEvaluation(t *testing.T) {
 		if err := app.RegisterService(service); err != nil {
 			t.Fatal(err)
 		}
+		markRunning(app)
 
 		const probes = 200
 		var healthy atomic.Int64
@@ -568,10 +579,11 @@ func TestHealthResultIsReusedBriefly(t *testing.T) {
 func TestReadinessDropsAtShutdownDespiteCache(t *testing.T) {
 	app := New(Config{Logger: slog.New(&healthTestLogger{})})
 	app.RegisterModules(&healthTestModule{})
+	markRunning(app)
 	if report := app.evaluateHealth(t.Context()); !report.Healthy {
 		t.Fatalf("health report = %+v, want healthy", report)
 	}
-	app.ready.Store(false) // as shutdown does
+	app.transition(appStateStopping)
 	if report := app.evaluateHealth(t.Context()); report.Healthy || !report.Modules["health"] {
 		t.Fatalf("health report after readiness dropped = %+v, want unready with the cached module result", report)
 	}
@@ -598,6 +610,7 @@ func TestStuckHealthCheckHoldsOneGoroutine(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		markRunning(app)
 		before := healthGoroutines()
 		for range 50 {
 			if report := app.evaluateHealth(t.Context()); report.Healthy {
@@ -625,6 +638,7 @@ func TestHealthCheckPanicReportsUnhealthy(t *testing.T) {
 	app.RegisterModules(&healthTestModule{check: func(context.Context) error {
 		panic("boom")
 	}})
+	markRunning(app)
 
 	if report := app.evaluateHealth(t.Context()); report.Healthy || report.Modules["health"] {
 		t.Fatalf("health report = %+v, want the panicking module unhealthy", report)
@@ -684,6 +698,14 @@ func TestShutdownCancelsHealthChecksBeforeClosingModules(t *testing.T) {
 			t.Fatalf("shutdown logged a health transition: %+v", entry)
 		}
 	}
+}
+
+// markRunning makes app count as running, so that its health depends only on
+// its checks. Components must be registered before.
+func markRunning(app *App) {
+	app.lifecycleMu.Lock()
+	defer app.lifecycleMu.Unlock()
+	app.state = appStateRunning
 }
 
 // drainHealth ends health evaluation for app and waits for its goroutines, so

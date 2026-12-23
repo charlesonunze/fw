@@ -147,9 +147,9 @@ func (l *lifecycleLogger) Handle(_ context.Context, record slog.Record) error {
 				return true
 			}
 			switch attr.Value.String() {
-			case appStateClosed.String():
+			case string(appStateClosed):
 				l.recorder.add("log state closed")
-			case appStateAborted.String():
+			case string(appStateAborted):
 				l.recorder.add("log state aborted")
 			}
 			return false
