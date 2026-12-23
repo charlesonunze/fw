@@ -90,3 +90,43 @@ jobs:
       - name: Vulnerability scan
         working-directory: ${{ matrix.directory }}
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  image:
+    name: Generated Docker Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: cmd/fw/go.mod
+          cache-dependency-path: cmd/fw/go.sum
+
+      - name: Generate a project
+        run: |
+          (cd cmd/fw && go build -o "$RUNNER_TEMP/fw" .)
+          cd ..
+          "$RUNNER_TEMP/fw" new shop --module example.com/shop --local "$GITHUB_WORKSPACE"
+          cd shop
+          "$RUNNER_TEMP/fw" generate module user
+
+      # The project's go.mod points at this checkout, which is ../fw from the
+      # project and /fw in the build.
+      - name: Build its image
+        run: |
+          cd ../shop
+          awk '/^RUN go mod download/ { print "COPY --from=fw . /fw" } 1' Dockerfile |
+            docker build --build-context fw="$GITHUB_WORKSPACE" --tag shop --file - .
+
+      - name: Run it, call it and stop it
+        run: |
+          trap 'docker logs shop' EXIT
+          set -x
+          docker run --detach --name shop --publish 127.0.0.1:8080:8080 shop
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/health/live
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' --json '{}' http://127.0.0.1:8080/user)
+          test "$status" = 201
+          # 65532 is the nonroot user of the distroless image.
+          test "$(docker top shop -o user,pid | awk 'NR == 2 { print $1 }')" = 65532
+          docker stop shop
+          test "$(docker inspect --format '{{ .State.ExitCode }}' shop)" = 0
