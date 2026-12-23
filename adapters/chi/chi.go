@@ -1,15 +1,5 @@
 // Package chi connects native Chi HTTP modules to fw's HTTP transport.
 //
-// Usage:
-//
-//	import fwchi "github.com/charlesonunze/fw/adapters/chi"
-//
-//	r := chi.NewRouter()
-//	httpTransport := fwhttp.New(fwchi.NewAdapter(r), fwhttp.Config{
-//		Middleware: []fwhttp.Middleware{tracingMiddleware},
-//	})
-//	app := fw.New(fw.Config{Transports: []fw.Transport{httpTransport}})
-//
 // The adapter populates http.Request.Pattern with the matched Chi route
 // template so outer standard HTTP middleware can use low-cardinality route
 // names and metric attributes.
