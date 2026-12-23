@@ -199,9 +199,9 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			transport: ModuleTransportHTTP,
 			setup: func(t *testing.T) {
 				generateModule(ModuleTransportNone)(t)
-				writeFixture(t, filepath.Join("internal", "modules", "user", "user_test.go"), "package user\n\ntype HTTPHandler struct{}\n")
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_test.go"), "package user\n\ntype httpHandler struct{}\n")
 			},
-			want: "package user would declare HTTPHandler twice",
+			want: "package user would declare httpHandler twice",
 		},
 		{
 			name:      "a missing module",

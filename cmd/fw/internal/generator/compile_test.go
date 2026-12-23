@@ -26,7 +26,7 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 		{"order-item", ModuleTransportHTTP},
 		{"category", ModuleTransportHTTP},
 		{"status", ModuleTransportGRPC},
-		{"http-client", ModuleTransportHTTP},
+		{"http-handler", ModuleTransportHTTP},
 		{"oauth2", ModuleTransportNone},
 		{"s3-bucket", ModuleTransportHTTP},
 		{"user2", ModuleTransportHTTP},

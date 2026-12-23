@@ -188,9 +188,13 @@ import (
 
 func TestStandIn(t *testing.T) {
 	t.Setenv("ENV", "")
-	err := New().Register(&fw.Deps{Services: fw.NewServiceRegistry()})
+	unset := New()
+	err := unset.Register(&fw.Deps{Services: fw.NewServiceRegistry()})
 	if err == nil || !strings.Contains(err.Error(), "ENV is not set") {
 		t.Fatalf("Register() error = %v, want one naming ENV", err)
+	}
+	if err := unset.Close(); err != nil {
+		t.Errorf("Close() after a failed Register: %v", err)
 	}
 
 	t.Setenv("ENV", "ADDRESS")
@@ -208,6 +212,9 @@ func TestStandIn(t *testing.T) {
 	CALL
 	if !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("stub error = %v, want errors.ErrUnsupported", err)
+	}
+	if err := module.Health(t.Context()); err != nil {
+		t.Errorf("Health() error = %v", err)
 	}
 	if err := module.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)

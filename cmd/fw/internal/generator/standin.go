@@ -376,13 +376,11 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 
 // Health reports whether the module is ready.
 func (m *Module) Health(ctx context.Context) error {
-	if m.service == nil {
-		return nil
-	}
 	return m.service.Health(ctx)
 }
 
-// Close releases the client.
+// Close releases the client. fw also calls it when Register fails, so there
+// may be no client yet.
 func (m *Module) Close() error {
 	if m.service == nil {
 		return nil

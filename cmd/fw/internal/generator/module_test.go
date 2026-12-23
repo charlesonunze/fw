@@ -83,7 +83,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 			t.Errorf("generated module missing %q:\n%s", declaration, wiring)
 		}
 	}
-	for _, unexpected := range []string{"RegisterRoutes", "HTTPHandler", "chi"} {
+	for _, unexpected := range []string{"RegisterRoutes", "httpHandler", "chi"} {
 		if strings.Contains(string(wiring), unexpected) {
 			t.Errorf("generated module file holds transport code %q:\n%s", unexpected, wiring)
 		}
@@ -114,11 +114,11 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 	}
 	for _, declaration := range []string{
 		"func (m *Module) RegisterRoutes(r chi.Router)",
-		"h := NewHTTPHandler(m.service, m.logger)",
+		"h := newHTTPHandler(m.service, m.logger)",
 		`r.Route("/user", func(r chi.Router) {`,
 		`r.Post("/", h.Create)`,
 		`r.Get("/{id}", h.GetByID)`,
-		"func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler",
+		"func newHTTPHandler(service Service, logger *slog.Logger) *httpHandler",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated HTTP handler missing %q:\n%s", declaration, handler)
@@ -257,12 +257,12 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 		t.Fatalf("ReadFile(user_grpc.go) error = %v", err)
 	}
 	for _, declaration := range []string{
-		"type GRPCHandler struct",
-		"func NewGRPCHandler(service Service, logger *slog.Logger) *GRPCHandler",
+		"type grpcHandler struct",
+		"func newGRPCHandler(service Service, logger *slog.Logger) *grpcHandler",
 		"func (m *Module) RegisterGRPC(server *grpc.Server)",
-		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
-		"func (h *GRPCHandler) CreateUser(",
-		"func (h *GRPCHandler) GetUser(",
+		"userpb.RegisterUserServiceServer(server, newGRPCHandler(m.service, m.logger))",
+		"func (h *grpcHandler) CreateUser(",
+		"func (h *grpcHandler) GetUser(",
 		"var _ fwgrpc.Module = (*Module)(nil)",
 	} {
 		if !strings.Contains(string(handler), declaration) {

@@ -18,8 +18,6 @@ func TestNewModuleRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 		{"repository", "package repository would declare Repository twice"},
 		{"name", "package name would declare Name twice"},
 		{"memory-repository", "would declare MemoryRepository twice"},
-		{"http-handler", "would declare HTTPHandler twice"},
-		{"new-http-handler", "would declare NewHTTPHandler twice"},
 		{"err-not-found", "would declare ErrNotFound twice"},
 		{"new", "new is predeclared in Go"},
 		{"error", "error is predeclared in Go"},
