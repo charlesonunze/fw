@@ -37,9 +37,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 			writeFixture(t, filepath.Join(base, "user_repository_test.go"), generatedRepositoryTests)
 			switch tt.transport {
 			case ModuleTransportHTTP:
-				if err := writeTemplate(filepath.Join(base, "user_http_test.go"), generatedHTTPTests, moduleData{Router: tt.router}); err != nil {
-					t.Fatal(err)
-				}
+				writeTemplateFixture(t, filepath.Join(base, "user_http_test.go"), generatedHTTPTests, struct{ Router string }{tt.router})
 			case ModuleTransportGRPC:
 				writeFixture(t, filepath.Join(base, "user_grpc_test.go"), generatedGRPCTests)
 			}

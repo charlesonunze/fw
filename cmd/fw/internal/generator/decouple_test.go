@@ -1,8 +1,6 @@
 package generator
 
 import (
-	"bytes"
-	"go/format"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,35 +21,24 @@ func TestMainTemplateUsesSelectedTransport(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "main.go")
 			data := projectData{ModulePath: "example.com/user-service", Router: tt.router, Transport: tt.transport, Port: ":8081"}
-			if err := writeTemplate(path, projectMainTmpl, data); err != nil {
-				t.Fatalf("writeTemplate() error = %v", err)
-			}
-			content, err := os.ReadFile(path)
+			main, err := render("main.go", projectMainTmpl, data)
 			if err != nil {
-				t.Fatalf("ReadFile(%q) error = %v", path, err)
+				t.Fatalf("render() error = %v", err)
 			}
 			for _, want := range slices.Concat(tt.want, []string{
 				`Addr: ":8081"`,
 				`"example.com/user-service/internal/modules"`,
 				"app.RegisterModules(modules.All()...)",
 			}) {
-				if !strings.Contains(string(content), want) {
-					t.Errorf("generated main missing %q:\n%s", want, content)
+				if !strings.Contains(string(main.content), want) {
+					t.Errorf("generated main missing %q:\n%s", want, main.content)
 				}
 			}
 			for _, unwanted := range tt.doNotWant {
-				if strings.Contains(string(content), unwanted) {
-					t.Errorf("generated main unexpectedly contains %q:\n%s", unwanted, content)
+				if strings.Contains(string(main.content), unwanted) {
+					t.Errorf("generated main unexpectedly contains %q:\n%s", unwanted, main.content)
 				}
-			}
-			formatted, err := format.Source(content)
-			if err != nil {
-				t.Fatalf("generated main is invalid Go: %v\n%s", err, content)
-			}
-			if !bytes.Equal(formatted, content) {
-				t.Errorf("generated main isn't gofmt-formatted:\n%s", content)
 			}
 		})
 	}
@@ -188,8 +175,8 @@ func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080\nEXPOSE 22", Transport: "http", Router: routerChi})
-	if err == nil || !strings.Contains(err.Error(), "invalid listen address") {
-		t.Fatalf("DecoupleModule() error = %v, want invalid address error", err)
+	if err == nil || !strings.Contains(err.Error(), "invalid --port") {
+		t.Fatalf("DecoupleModule() error = %v, want an invalid port error", err)
 	}
 	if _, statErr := os.Lstat("output"); !os.IsNotExist(statErr) {
 		t.Fatalf("output created for invalid port; stat error = %v", statErr)
@@ -352,20 +339,6 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 	}
 }
 
-func TestWriteGoModDoesNotPinUnreleasedFrameworkVersion(t *testing.T) {
-	output := t.TempDir()
-	if err := writeGoMod(output, "user-service", "1.25.2"); err != nil {
-		t.Fatalf("writeGoMod() error = %v", err)
-	}
-	content, err := os.ReadFile(filepath.Join(output, "go.mod"))
-	if err != nil {
-		t.Fatalf("ReadFile(go.mod) error = %v", err)
-	}
-	if strings.Contains(string(content), "v0.0.0") {
-		t.Errorf("generated go.mod pins v0.0.0 without a replacement:\n%s", content)
-	}
-}
-
 func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
@@ -503,4 +476,14 @@ func writeFixture(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile(%q) error = %v", path, err)
 	}
+}
+
+// writeTemplateFixture writes a file made from a template to path.
+func writeTemplateFixture(t *testing.T, path, tmpl string, data any) {
+	t.Helper()
+	file, err := render(path, tmpl, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, path, string(file.content))
 }

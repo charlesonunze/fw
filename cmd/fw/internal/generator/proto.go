@@ -12,94 +12,56 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-
-	"golang.org/x/mod/modfile"
 )
-
-type protoData struct {
-	names
-	ModulePath string // e.g. "github.com/you/myapp"
-}
 
 // NewProto scaffolds a .proto file for an existing module and generates its
 // Go code. The module's own code supplies its names: its package, and the
 // type its Service creates.
-func NewProto(w io.Writer, name, modPath string) (err error) {
-	if _, err := parseName(name); err != nil {
-		return err
-	}
-	if err := validateModulePath(modPath); err != nil {
-		return err
-	}
+func NewProto(w io.Writer, name, modPath string) error {
 	m, err := existingModule(name)
 	if err != nil {
 		return err
 	}
-	n := m.names
-	protoFile, pbOut := protoPaths(n)
-	if err := checkProtoFileAbsent(n, protoFile); err != nil {
+	proto, err := renderProto(templateData{names: m.names, ModulePath: modPath})
+	if err != nil {
 		return err
 	}
 	if err := checkProtoTools(); err != nil {
-		return err
-	}
-	proto, err := renderProto(n, protoFile, protoData{names: n, ModulePath: modPath})
-	if err != nil {
 		return err
 	}
 	if err := writeProto(w, proto, modPath); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(w, "\nProto file created at %s\n", protoFile)
-	fmt.Fprintf(w, "Generated Go code will be at %s/\n", pbOut)
+	fmt.Fprintf(w, "\nProto file created at %s\n", proto.path)
+	fmt.Fprintf(w, "Generated Go code will be at %s/\n", filepath.Join(moduleDir(m.Dir), "pb"))
 	return nil
 }
 
-// protoPaths returns where a module's proto file and its Go code go. The
-// proto file follows buf's layout: package orderitem.v1 lives in
-// proto/orderitem/v1/orderitem.proto. The Go code stays in the module.
-func protoPaths(n names) (protoFile, pbOut string) {
-	return filepath.Join("proto", n.Package, "v1", n.Package+".proto"), filepath.Join(moduleDir(n), "pb")
-}
-
-// oldProtoFile returns where fw v0.5 put a module's proto file.
-func oldProtoFile(n names) string {
-	return filepath.Join("proto", n.Package+".proto")
-}
-
-// renderProto renders a module's proto file after checking that it doesn't
-// exist yet.
-func renderProto(n names, protoFile string, data protoData) (renderedFile, error) {
-	if err := checkProtoFileAbsent(n, protoFile); err != nil {
+// renderProto renders a module's proto file. The file follows buf's layout:
+// package orderitem.v1 goes in proto/orderitem/v1/orderitem.proto. It fails
+// if the module has a proto file, there or in proto/orderitem.proto, where
+// fw v0.5 put it, because a second one would generate the same Go code
+// again.
+func renderProto(data templateData) (renderedFile, error) {
+	name := data.Package + ".proto"
+	path := filepath.Join("proto", data.Package, "v1", name)
+	if err := validateLocalDirectoryPath(filepath.Dir(path)); err != nil {
 		return renderedFile{}, err
 	}
-	return render(protoFile, protoFileTmpl, data)
-}
-
-// checkProtoFileAbsent refuses a module whose proto file exists, in either
-// the current place or the place older versions of fw used. A second proto
-// file for the module would generate the same Go code again.
-func checkProtoFileAbsent(n names, protoFile string) error {
-	if err := validateLocalDirectoryPath(filepath.Dir(protoFile)); err != nil {
-		return err
-	}
-	for _, path := range []string{protoFile, oldProtoFile(n)} {
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("proto file %q already exists", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect proto file %q: %w", path, err)
+	for _, path := range []string{path, filepath.Join("proto", name)} {
+		if err := checkAbsent(path, fmt.Errorf("proto file %q already exists", path)); err != nil {
+			return renderedFile{}, err
 		}
 	}
-	return nil
+	return render(path, protoFileTmpl, data)
 }
 
 // writeProto writes a rendered proto file and generates its Go code. If
 // either step fails, it removes the proto file again, and the directories it
 // was written into if nothing else is in them.
 func writeProto(w io.Writer, proto renderedFile, modPath string) (err error) {
-	fmt.Fprintf(w, "  create %s\n", proto.path)
-	if err := writeFileExclusive(proto.path, proto.content, 0o644); err != nil {
+	if err := createFiles(w, "", proto); err != nil {
 		return err
 	}
 	defer removeProtoOnError(proto.path, &err)
@@ -119,9 +81,9 @@ func removeProtoOnError(path string, result *error) {
 		*result = errors.Join(*result, fmt.Errorf("remove incomplete proto file %s: %w", path, err))
 		return
 	}
-	versionDir := filepath.Dir(path)
-	_ = os.Remove(versionDir)
-	_ = os.Remove(filepath.Dir(versionDir))
+	for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
+		_ = os.Remove(dir) // fails for a directory that isn't empty
+	}
 }
 
 // GenerateProto generates Go code for every .proto file under proto/ whose
@@ -130,9 +92,6 @@ func removeProtoOnError(path string, result *error) {
 // belongs to another module, such as a vendored google/api file, is
 // skipped.
 func GenerateProto(w io.Writer, modPath string) error {
-	if err := validateModulePath(modPath); err != nil {
-		return err
-	}
 	if err := validateLocalDirectoryPath("proto"); err != nil {
 		return err
 	}
@@ -182,10 +141,7 @@ func GenerateProto(w io.Writer, modPath string) error {
 		fmt.Fprintf(w, "  gen    %s → %s/\n", target.file, target.dir)
 		files = append(files, target.file)
 	}
-	if err := runProtoc(w, modPath, files); err != nil {
-		return fmt.Errorf("protoc failed: %w", err)
-	}
-	return nil
+	return runProtoc(w, modPath, files)
 }
 
 // goPackagePattern matches a proto file's go_package option, as
@@ -306,13 +262,9 @@ const (
 // runtime the project already uses, so the code it generates matches that
 // runtime, and protoc-gen-go-grpc at the release fw is tested with.
 func protocPluginFlags(w io.Writer) ([]string, error) {
-	content, err := os.ReadFile("go.mod")
+	file, err := readGoMod("go.mod")
 	if err != nil {
-		return nil, fmt.Errorf("read go.mod: %w", err)
-	}
-	file, err := modfile.Parse("go.mod", content, nil)
-	if err != nil {
-		return nil, fmt.Errorf("parse go.mod: %w", err)
+		return nil, err
 	}
 	have := map[string]bool{}
 	for _, tool := range file.Tool {

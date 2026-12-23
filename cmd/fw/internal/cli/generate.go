@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"fmt"
-
 	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
 
 	"github.com/spf13/cobra"
@@ -36,9 +34,9 @@ Supported transports are http, grpc, and none. HTTP is the default. Add
 another transport later with 'fw gen transport'.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			modPath, err := generator.DetectModulePath(".")
+			modPath, err := projectModulePath()
 			if err != nil {
-				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+				return err
 			}
 			return generator.NewModule(cmd.OutOrStdout(), args[0], modPath, config)
 		},
@@ -59,9 +57,9 @@ Name it with lowercase words separated by hyphens. rate-limiter gives package
 ratelimiter and the service name "rate-limiter".`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			modPath, err := generator.DetectModulePath(".")
+			modPath, err := projectModulePath()
 			if err != nil {
-				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+				return err
 			}
 			return generator.NewService(cmd.OutOrStdout(), args[0], modPath)
 		},
@@ -81,9 +79,9 @@ func newTransportCommand() *cobra.Command {
 <package>_grpc.go.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			modPath, err := generator.DetectModulePath(".")
+			modPath, err := projectModulePath()
 			if err != nil {
-				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+				return err
 			}
 			return generator.AddTransport(cmd.OutOrStdout(), args[0], modPath, config)
 		},
@@ -105,9 +103,9 @@ Without arguments: regenerates Go code for every .proto file under proto/
 whose go_package is in this project, where its go_package says.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			modPath, err := generator.DetectModulePath(".")
+			modPath, err := projectModulePath()
 			if err != nil {
-				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+				return err
 			}
 			if len(args) == 0 {
 				return generator.GenerateProto(cmd.OutOrStdout(), modPath)

@@ -211,6 +211,8 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 		{"missing file", "", "read go.mod"},
 		{"missing version", "module example.com/app\n", "go directive"},
 		{"invalid version", "module example.com/app\ngo invalid\n", "parse go.mod"},
+		// go.mod allows it, but patch releases have no candidates.
+		{"impossible version", "module example.com/app\ngo 1.26.3rc1\n", "invalid Go version"},
 		{"malformed require", "module example.com/app\ngo 1.26.9\nrequire (\n", "parse go.mod"},
 		{"unknown directive", "module example.com/app\ngo 1.26.9\nunknown value\n", "parse go.mod"},
 	}

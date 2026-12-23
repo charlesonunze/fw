@@ -84,9 +84,21 @@ func pascalWords(words []string) string {
 	return result.String()
 }
 
-// moduleDir returns the directory of the module named n.
-func moduleDir(n names) string {
-	return filepath.Join("internal", "modules", n.Dir)
+// moduleDir returns the path of a module's directory, dir, in its project.
+func moduleDir(dir string) string {
+	return filepath.Join("internal", "modules", dir)
+}
+
+// modulePrefix returns what the paths of a module's files start with, such
+// as internal/modules/user/user.
+func modulePrefix(n names) string {
+	return filepath.Join(moduleDir(n.Dir), n.Package)
+}
+
+// moduleImportPath returns the import path of the module in the directory
+// dir of the project at modPath.
+func moduleImportPath(modPath, dir string) string {
+	return modPath + "/internal/modules/" + dir
 }
 
 // moduleNames returns the names of the module in internal/modules/<dir>,

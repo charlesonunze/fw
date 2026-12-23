@@ -1,15 +1,11 @@
 package generator
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"path/filepath"
 )
-
-type serviceData struct {
-	names
-	ModulePath string
-}
 
 // NewService generates a standalone application service package and its
 // test. It renders and checks both files before it writes either, and prints
@@ -19,30 +15,19 @@ func NewService(w io.Writer, name, modPath string) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := validateModulePath(modPath); err != nil {
-		return err
-	}
 	if err := checkNewName(name, n, modPath, kindService); err != nil {
 		return err
 	}
 
 	base := filepath.Join("internal", "services", n.Package)
-	data := serviceData{names: n, ModulePath: modPath}
-	var files []renderedFile
-	for _, template := range []moduleTemplate{
+	files, err := renderAll(filepath.Join(base, n.Package), []fileTemplate{
 		{"_service.go", serviceTmpl},
 		{"_service_test.go", serviceTestTmpl},
-	} {
-		file, err := render(filepath.Join(base, n.Package+template.suffix), template.tmpl, data)
-		if err != nil {
-			return err
-		}
-		files = append(files, file)
+	}, templateData{names: n, ModulePath: modPath})
+	if err != nil {
+		return err
 	}
-	if err := checkGenerated(files); err != nil {
-		return fmt.Errorf("invalid name %q: %w", name, err)
-	}
-	if err := checkHiddenImports(files); err != nil {
+	if err := cmp.Or(checkGenerated(files), checkHiddenImports(files)); err != nil {
 		return fmt.Errorf("invalid name %q: %w", name, err)
 	}
 
@@ -53,7 +38,7 @@ func NewService(w io.Writer, name, modPath string) (err error) {
 		return err
 	}
 	defer cleanupGeneratedDir(base, &err)
-	if err = writeRendered(w, files); err != nil {
+	if err = createFiles(w, "", files...); err != nil {
 		return err
 	}
 

@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -22,21 +23,11 @@ type ModuleConfig struct {
 	Router    string
 }
 
-type moduleData struct {
-	names
-	ModulePath string // go module path, e.g. "github.com/you/myapp"
-	Transport  string
-	Router     string
-}
-
 // NewModule generates a flat, self-contained module package. It renders and
 // checks every file before it writes any, and prints what it did to w.
 func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err error) {
 	n, err := parseName(name)
 	if err != nil {
-		return err
-	}
-	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
 	transport, err := moduleTransport(config.Transport)
@@ -59,12 +50,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 
-	data := moduleData{
-		names:      n,
-		ModulePath: modPath,
-		Transport:  transport,
-		Router:     router,
-	}
+	data := templateData{names: n, ModulePath: modPath}
 	if err := checkModuleFiles(name, data); err != nil {
 		return err
 	}
@@ -73,16 +59,15 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 	var proto renderedFile
-	protoFile, _ := protoPaths(n)
 	if transport == ModuleTransportGRPC {
-		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
+		if proto, err = renderProto(data); err != nil {
 			return err
 		}
 	}
 
 	// Add the module to the modules file in memory, so a file that fw can't
 	// update is known before anything is written.
-	importPath := modPath + "/internal/modules/" + n.Dir
+	importPath := moduleImportPath(modPath, n.Dir)
 	existing, err := readModulesFile()
 	if err != nil {
 		return err
@@ -97,7 +82,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		listed, unlisted = addToModulesFile(existing.content, importPath, n.Package)
 	}
 
-	base := moduleDir(n)
+	base := moduleDir(n.Dir)
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
 		return err
 	}
@@ -105,7 +90,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 	defer cleanupGeneratedDir(base, &err)
-	if err = writeRendered(w, files); err != nil {
+	if err = createFiles(w, "", files...); err != nil {
 		return err
 	}
 	if transport == ModuleTransportGRPC {
@@ -148,17 +133,10 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 	return nil
 }
 
-// moduleTemplate is one file of a module: its name after the package prefix,
-// and its template.
-type moduleTemplate struct {
-	suffix string
-	tmpl   string
-}
-
 // moduleTemplates lists the files of a module with the given transport. The
 // module file is the same for every transport.
-func moduleTemplates(transport, router string) []moduleTemplate {
-	templates := []moduleTemplate{
+func moduleTemplates(transport, router string) []fileTemplate {
+	templates := []fileTemplate{
 		{"_module.go", moduleWiringTmpl},
 		{"_model.go", moduleModelTmpl},
 		{"_service.go", moduleServiceTmpl},
@@ -173,47 +151,33 @@ func moduleTemplates(transport, router string) []moduleTemplate {
 }
 
 // transportTemplate returns the file that serves a module over a transport.
-func transportTemplate(transport, router string) moduleTemplate {
+func transportTemplate(transport, router string) fileTemplate {
 	switch {
 	case transport == ModuleTransportGRPC:
-		return moduleTemplate{"_grpc.go", moduleGRPCTmpl}
+		return fileTemplate{"_grpc.go", moduleGRPCTmpl}
 	case router == routerGin:
-		return moduleTemplate{"_http.go", moduleGinHTTPTmpl}
+		return fileTemplate{"_http.go", moduleGinHTTPTmpl}
 	default:
-		return moduleTemplate{"_http.go", moduleHTTPTmpl}
+		return fileTemplate{"_http.go", moduleHTTPTmpl}
 	}
 }
 
 // renderModuleFiles renders a module's files in memory.
-func renderModuleFiles(data moduleData, templates []moduleTemplate) ([]renderedFile, error) {
-	prefix := filepath.Join(moduleDir(data.names), data.Package)
-	files := make([]renderedFile, 0, len(templates))
-	for _, t := range templates {
-		file, err := render(prefix+t.suffix, t.tmpl, data)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, file)
-	}
-	return files, nil
+func renderModuleFiles(data templateData, templates []fileTemplate) ([]renderedFile, error) {
+	return renderAll(modulePrefix(data.names), templates, data)
 }
 
 // checkModuleFiles checks the files of a module that has every transport, for
 // both routers, so a name that works for one transport can't break when the
 // module gains another.
-func checkModuleFiles(input string, data moduleData) error {
+func checkModuleFiles(input string, data templateData) error {
 	for _, router := range []string{routerChi, routerGin} {
-		all := data
-		all.Transport, all.Router = ModuleTransportHTTP, router
 		templates := append(moduleTemplates(ModuleTransportHTTP, router), transportTemplate(ModuleTransportGRPC, ""))
-		files, err := renderModuleFiles(all, templates)
+		files, err := renderModuleFiles(data, templates)
 		if err != nil {
 			return err
 		}
-		if err := checkGenerated(files); err != nil {
-			return fmt.Errorf("invalid name %q: %w", input, err)
-		}
-		if err := checkHiddenImports(files); err != nil {
+		if err := cmp.Or(checkGenerated(files), checkHiddenImports(files)); err != nil {
 			return fmt.Errorf("invalid name %q: %w", input, err)
 		}
 	}

@@ -51,7 +51,7 @@ func existingModule(input string) (*moduleSource, error) {
 			continue
 		}
 		seen[dir] = true
-		path := filepath.Join("internal", "modules", dir)
+		path := moduleDir(dir)
 		if err := validateLocalDirectoryPath(path); err != nil {
 			return nil, err
 		}
@@ -72,7 +72,7 @@ func existingModule(input string) (*moduleSource, error) {
 	}
 	switch len(found) {
 	case 0:
-		return nil, fmt.Errorf("module %q not found at %s: run 'fw gen module %s' first", input, moduleDir(n), input)
+		return nil, fmt.Errorf("module %q not found at %s: run 'fw gen module %s' first", input, moduleDir(n.Dir), input)
 	case 1:
 		return readModule(found[0])
 	default:
@@ -83,7 +83,7 @@ func existingModule(input string) (*moduleSource, error) {
 // readModule reads the module in internal/modules/<dir>. Its package is that
 // of its first file.
 func readModule(dir string) (*moduleSource, error) {
-	path := filepath.Join("internal", "modules", dir)
+	path := moduleDir(dir)
 	files, err := readGoDir(path, false)
 	if err != nil {
 		return nil, err

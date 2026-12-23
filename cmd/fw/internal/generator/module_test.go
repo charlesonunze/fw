@@ -157,11 +157,9 @@ func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
 		{ModuleTransportGRPC, ""},
 		{ModuleTransportNone, ""},
 	} {
-		data := moduleData{
+		data := templateData{
 			names:      names{Package: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
 			ModulePath: "example.com/app",
-			Transport:  transport.transport,
-			Router:     transport.router,
 		}
 		files, err := renderModuleFiles(data, moduleTemplates(transport.transport, transport.router))
 		if err != nil {
@@ -286,8 +284,8 @@ func TestTransportFilesAssertTheirTransportsModule(t *testing.T) {
 		{ModuleTransportHTTP, routerGin, `fwrouter "github.com/charlesonunze/fw/adapters/gin"`},
 		{ModuleTransportGRPC, "", `fwgrpc "github.com/charlesonunze/fw/transport/grpc"`},
 	} {
-		data := moduleData{names: n, ModulePath: "example.com/app", Transport: tt.transport, Router: tt.router}
-		files, err := renderModuleFiles(data, []moduleTemplate{transportTemplate(tt.transport, tt.router)})
+		data := templateData{names: n, ModulePath: "example.com/app"}
+		files, err := renderModuleFiles(data, []fileTemplate{transportTemplate(tt.transport, tt.router)})
 		if err != nil {
 			t.Fatal(err)
 		}

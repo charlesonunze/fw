@@ -280,7 +280,7 @@ func TestProjectPromptUsesCommandStreams(t *testing.T) {
 		{name: "prompt", input: "  example.com/app  \n", wantError: `unsupported router "invalid"`},
 		{name: "flag", module: "example.com/app", wantError: `unsupported router "invalid"`},
 		{name: "empty path", input: " \n", wantError: "module path is required"},
-		{name: "read failure", wantError: "failed to read input"},
+		{name: "read failure", wantError: "read input"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -350,6 +350,28 @@ func TestDecouplePromptsForTheModulePath(t *testing.T) {
 	}
 	if !strings.Contains(string(goMod), "module example.com/acme/users\n") {
 		t.Errorf("go.mod = %q, want the module path from the prompt", goMod)
+	}
+}
+
+func TestDecoupleChecksItsFlagsBeforeItAsks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeCLIFile(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	for flag, want := range map[string]string{
+		"--port=8081":      `invalid --port "8081": start it with a colon`,
+		"--transport=smtp": `unsupported transport "smtp"`,
+	} {
+		cmd := newRootCommand()
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(io.Discard)
+		cmd.SetIn(strings.NewReader("example.com/user\n"))
+		cmd.SetArgs([]string{"dec", "user", flag})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("fw dec user %s = %v, want %q", flag, err, want)
+		}
+		if output.Len() > 0 {
+			t.Errorf("fw dec user %s printed %q first", flag, output.String())
+		}
 	}
 }
 

@@ -34,11 +34,9 @@ func TestAddTransportAddsHTTPToAModuleWithoutOne(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := render("orderitem_http.go", transportTemplate(ModuleTransportHTTP, router).tmpl, moduleData{
+			want, err := render("orderitem_http.go", transportTemplate(ModuleTransportHTTP, router).tmpl, templateData{
 				names:      names{Package: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
 				ModulePath: "example.com/app",
-				Transport:  ModuleTransportHTTP,
-				Router:     router,
 			})
 			if err != nil {
 				t.Fatal(err)

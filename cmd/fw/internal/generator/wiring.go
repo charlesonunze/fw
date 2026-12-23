@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -11,7 +12,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -141,7 +142,7 @@ func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
 	quoted := strconv.Quote(importPath)
 	for _, decl := range file.Decls {
 		general, ok := decl.(*ast.GenDecl)
-		if !ok || general.Tok != token.IMPORT || !containsSpec(general, fwImport) {
+		if !ok || !slices.Contains(general.Specs, ast.Spec(fwImport)) {
 			continue
 		}
 		if general.Lparen.IsValid() {
@@ -187,7 +188,7 @@ func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
 	}
 
 	// Apply the edits from the end, so each one's offsets stay valid.
-	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
+	slices.SortFunc(edits, func(a, b edit) int { return cmp.Compare(b.start, a.start) })
 	updated := string(content)
 	for _, e := range edits {
 		updated = updated[:e.start] + e.text + updated[e.end:]
@@ -215,7 +216,7 @@ func moduleList(file *ast.File, fwName string) (*ast.CompositeLit, error) {
 		})
 	}
 	if len(lists) != 1 {
-		return nil, fmt.Errorf("its function All doesn't build exactly one []fw.Module list")
+		return nil, errors.New("its function All doesn't build exactly one []fw.Module list")
 	}
 	return lists[0], nil
 }
@@ -237,15 +238,6 @@ func isModuleSlice(expression ast.Expr, fwName string) bool {
 	}
 	ident, ok := selector.X.(*ast.Ident)
 	return ok && ident.Name == fwName
-}
-
-func containsSpec(decl *ast.GenDecl, target ast.Spec) bool {
-	for _, spec := range decl.Specs {
-		if spec == target {
-			return true
-		}
-	}
-	return false
 }
 
 // afterComma takes the source between a list's last element and its closing

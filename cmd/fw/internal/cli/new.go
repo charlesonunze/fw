@@ -45,10 +45,10 @@ func promptModulePath(cmd *cobra.Command, prompt string) (string, error) {
 	input, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
 	modulePath := strings.TrimSpace(input)
 	if err != nil && (!errors.Is(err, io.EOF) || modulePath == "") {
-		return "", fmt.Errorf("failed to read input: %w", err)
+		return "", fmt.Errorf("read input: %w", err)
 	}
 	if modulePath == "" {
-		return "", fmt.Errorf("module path is required")
+		return "", errors.New("module path is required")
 	}
 	return modulePath, nil
 }

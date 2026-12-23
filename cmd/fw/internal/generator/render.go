@@ -2,15 +2,12 @@ package generator
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"go/types"
-	"io"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,15 +49,31 @@ func render(path, tmpl string, data any) (renderedFile, error) {
 	return renderedFile{path: path, content: formatted}, nil
 }
 
-// writeRendered creates each file, refusing to overwrite one that exists.
-func writeRendered(w io.Writer, files []renderedFile) error {
-	for _, file := range files {
-		fmt.Fprintf(w, "  create %s\n", file.path)
-		if err := writeFileExclusive(file.path, file.content, 0o644); err != nil {
-			return err
+// fileTemplate is a template for one file of a package, and what the file's
+// name has after the package's, such as _service.go.
+type fileTemplate struct {
+	suffix string
+	tmpl   string
+}
+
+// renderAll renders each template with data. A file's path is prefix, such
+// as internal/modules/user/user, and the template's suffix.
+func renderAll(prefix string, templates []fileTemplate, data any) ([]renderedFile, error) {
+	files := make([]renderedFile, 0, len(templates))
+	for _, t := range templates {
+		file, err := render(prefix+t.suffix, t.tmpl, data)
+		if err != nil {
+			return nil, err
 		}
+		files = append(files, file)
 	}
-	return nil
+	return files, nil
+}
+
+// templateData fills the templates of modules, services and proto files.
+type templateData struct {
+	names
+	ModulePath string // the project's, such as github.com/you/myapp
 }
 
 // checkNewName rejects a name for a new module or service when Go couldn't
@@ -109,12 +122,10 @@ func checkNewName(input string, n names, modPath, kind string) error {
 		other = kindModule
 	}
 	otherDir := filepath.Join("internal", other+"s", n.Package)
-	if _, err := os.Lstat(otherDir); err == nil {
-		return fmt.Errorf("invalid name %q: %s %s already exists, and cmd/main.go can't import two packages named %s", input, other, otherDir, n.Package)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect %s: %w", otherDir, err)
-	}
-	return nil
+	return checkAbsent(otherDir, fmt.Errorf(
+		"invalid name %q: %s %s already exists, and cmd/main.go can't import two packages named %s",
+		input, other, otherDir, n.Package,
+	))
 }
 
 // mainNames returns every name that a generated cmd/main.go imports or
@@ -122,7 +133,7 @@ func checkNewName(input string, n names, modPath, kind string) error {
 func mainNames() (map[string]bool, error) {
 	reserved := map[string]bool{"fwgrpc": true, "grpc": true}
 	for _, router := range []string{routerChi, routerGin} {
-		data := projectData{ProjectName: "app", ModulePath: "example.com/app", Router: router}
+		data := projectData{ModulePath: "example.com/app", Router: router}
 		rendered, err := render(filepath.Join("cmd", "main.go"), projectMainTmpl, data)
 		if err != nil {
 			return nil, err

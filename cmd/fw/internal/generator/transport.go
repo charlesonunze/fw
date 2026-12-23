@@ -14,12 +14,6 @@ import (
 // checks the new files together with the module's own before it writes any,
 // and prints what it did to w.
 func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err error) {
-	if _, err := parseName(name); err != nil {
-		return err
-	}
-	if err := validateModulePath(modPath); err != nil {
-		return err
-	}
 	var router string
 	switch config.Transport {
 	case ModuleTransportHTTP:
@@ -40,7 +34,7 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 	if err := checkTransportNeeds(m); err != nil {
 		return err
 	}
-	tests, err := readGoDir(moduleDir(m.names), true)
+	tests, err := readGoDir(moduleDir(m.Dir), true)
 	if err != nil {
 		return err
 	}
@@ -51,44 +45,36 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 	}
 
 	n := m.names
-	data := moduleData{names: n, ModulePath: modPath, Transport: config.Transport, Router: router}
-	files, err := renderModuleFiles(data, []moduleTemplate{transportTemplate(config.Transport, router)})
+	data := templateData{names: n, ModulePath: modPath}
+	template := transportTemplate(config.Transport, router)
+	handler, err := render(modulePrefix(n)+template.suffix, template.tmpl, data)
 	if err != nil {
 		return err
 	}
-	for _, file := range files {
-		if _, err := os.Lstat(file.path); err == nil {
-			return fmt.Errorf("can't add %s to module %q: %s already exists", transportLabel(config.Transport), n.Kebab, file.path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect %s: %w", file.path, err)
-		}
+	refuse := fmt.Sprintf("can't add %s to module %q", transportLabel(config.Transport), n.Kebab)
+	if err := checkAbsent(handler.path, fmt.Errorf("%s: %s already exists", refuse, handler.path)); err != nil {
+		return err
 	}
-	var existing []renderedFile
+	var files []renderedFile
 	for _, file := range slices.Concat(m.files, tests) {
-		existing = append(existing, renderedFile{path: file.path, content: file.content})
+		files = append(files, renderedFile{path: file.path, content: file.content})
 	}
-	if err := checkGenerated(append(existing, files...)); err != nil {
-		return fmt.Errorf("can't add %s to module %q: %w", transportLabel(config.Transport), n.Kebab, err)
+	if err := checkGenerated(append(files, handler)); err != nil {
+		return fmt.Errorf("%s: %w", refuse, err)
 	}
 	var proto renderedFile
-	protoFile, _ := protoPaths(n)
 	if config.Transport == ModuleTransportGRPC {
-		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
+		if proto, err = renderProto(data); err != nil {
 			return err
 		}
 	}
 
-	if err := writeRendered(w, files); err != nil {
+	if err := createFiles(w, "", handler); err != nil {
 		return err
 	}
 	defer func() {
-		if err == nil {
-			return
-		}
-		for _, file := range files {
-			if removeErr := os.Remove(file.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				err = errors.Join(err, fmt.Errorf("remove incomplete file %s: %w", file.path, removeErr))
-			}
+		if err != nil {
+			err = errors.Join(err, os.Remove(handler.path))
 		}
 	}()
 	if config.Transport == ModuleTransportGRPC {

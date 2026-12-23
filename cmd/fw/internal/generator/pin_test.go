@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,23 +28,27 @@ func TestPinnedVersion(t *testing.T) {
 	}
 }
 
-func TestPinFWModulesRequiresTheCLIsVersion(t *testing.T) {
-	dir := t.TempDir()
-	writeGoModFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
-	setCLIVersion(t, "v0.6.0")
+func TestRequireFWPinsTheCLIsVersion(t *testing.T) {
+	for router, server := range map[string]string{
+		routerChi: "github.com/charlesonunze/fw/adapters/chi",
+		routerGin: "github.com/charlesonunze/fw/adapters/gin",
+		"":        "github.com/charlesonunze/fw/transport/grpc",
+	} {
+		dir := t.TempDir()
+		writeGoModFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
+		setCLIVersion(t, "v0.6.0")
 
-	var out bytes.Buffer
-	if err := pinFWModules(&out, dir, fwImportPath, adapterModule(routerChi)); err != nil {
-		t.Fatalf("pinFWModules() error = %v", err)
-	}
-	got := requirements(t, filepath.Join(dir, "go.mod"))
-	for _, path := range []string{fwImportPath, adapterModule(routerChi)} {
-		if got[path] != "v0.6.0" {
-			t.Errorf("go.mod requires %s %q, want v0.6.0", path, got[path])
+		var out bytes.Buffer
+		if err := requireFW(&out, dir, router, ""); err != nil {
+			t.Fatalf("requireFW(%q) error = %v", router, err)
 		}
-	}
-	if want := "  edit   go mod (fw v0.6.0)\n"; out.String() != want {
-		t.Errorf("pinFWModules() printed %q, want %q", out.String(), want)
+		want := map[string]string{"github.com/charlesonunze/fw": "v0.6.0", server: "v0.6.0"}
+		if got := requirements(t, filepath.Join(dir, "go.mod")); !maps.Equal(got, want) {
+			t.Errorf("requireFW(%q) made go.mod require %v, want %v", router, got, want)
+		}
+		if want := "  edit   go mod (fw v0.6.0)\n"; out.String() != want {
+			t.Errorf("requireFW(%q) printed %q, want %q", router, out.String(), want)
+		}
 	}
 }
 

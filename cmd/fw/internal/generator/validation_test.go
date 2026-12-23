@@ -34,12 +34,12 @@ func TestValidateModulePath(t *testing.T) {
 
 func TestValidatePort(t *testing.T) {
 	for _, address := range []string{":1", ":8080", ":65535"} {
-		if _, err := validatePort(address); err != nil {
+		if err := validatePort(address); err != nil {
 			t.Errorf("validatePort(%q) error = %v", address, err)
 		}
 	}
 	for _, address := range []string{"", "8080", ":0", ":65536", ":8080/path", "localhost:8080", ":8080\nEXPOSE 22"} {
-		if _, err := validatePort(address); err == nil {
+		if err := validatePort(address); err == nil {
 			t.Errorf("validatePort(%q) error = nil, want validation error", address)
 		}
 	}

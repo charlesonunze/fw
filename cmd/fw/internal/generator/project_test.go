@@ -1,8 +1,6 @@
 package generator
 
 import (
-	"go/parser"
-	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -38,16 +36,11 @@ func TestProjectMainTemplateSupportsRouters(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "main.go")
-			data := projectData{ProjectName: "app", ModulePath: "example.com/app", Router: tt.router}
-			if err := writeTemplate(path, projectMainTmpl, data); err != nil {
-				t.Fatalf("writeTemplate() error = %v", err)
-			}
-
-			content, err := os.ReadFile(path)
+			main, err := render("main.go", projectMainTmpl, projectData{ModulePath: "example.com/app", Router: tt.router})
 			if err != nil {
-				t.Fatalf("ReadFile(%q) error = %v", path, err)
+				t.Fatalf("render() error = %v", err)
 			}
+			content := main.content
 			if !strings.Contains(string(content), tt.wantImport) {
 				t.Errorf("generated main missing import %s:\n%s", tt.wantImport, content)
 			}
@@ -65,9 +58,6 @@ func TestProjectMainTemplateSupportsRouters(t *testing.T) {
 			releaseMode := "if os.Getenv(gin.EnvGinMode) == \"\" {\n\t\tgin.SetMode(gin.ReleaseMode)\n\t}\n\trouter := gin.New()"
 			if got := strings.Contains(string(content), releaseMode); got != (tt.router == routerGin) {
 				t.Errorf("generated main sets gin's release mode = %v, want %v:\n%s", got, tt.router == routerGin, content)
-			}
-			if _, err := parser.ParseFile(token.NewFileSet(), path, content, parser.AllErrors); err != nil {
-				t.Errorf("generated main is invalid Go: %v\n%s", err, content)
 			}
 		})
 	}
@@ -142,9 +132,7 @@ func TestNewProjectCompilesAndServesNativeRoutes(t *testing.T) {
 func writeNativeRouteTest(t *testing.T, dir, userImport, router string) {
 	t.Helper()
 	data := struct{ UserImport, Router string }{userImport, router}
-	if err := writeTemplate(filepath.Join(dir, "native_routes_test.go"), nativeRoutesTestTmpl, data); err != nil {
-		t.Fatal(err)
-	}
+	writeTemplateFixture(t, filepath.Join(dir, "native_routes_test.go"), nativeRoutesTestTmpl, data)
 }
 
 const nativeRoutesTestTmpl = `package application_test
@@ -271,6 +259,36 @@ func TestNewProjectRejectsUnsafeInputBeforeCreatingFiles(t *testing.T) {
 	}
 	if _, err := os.Lstat("todo"); !os.IsNotExist(err) {
 		t.Fatalf("project was created for invalid module path; stat error = %v", err)
+	}
+}
+
+// A local fw has to have every module that go.mod's replace directives name.
+func TestLocalFWNeedsItsModules(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ missing, add string }{
+		{"local fw path", "go.mod"},
+		{"local gRPC transport path", "transport/grpc/go.mod"},
+		{"local chi adapter path", "adapters/chi/go.mod"},
+	} {
+		err := NewProject(io.Discard, "todo", "example.com/todo", routerChi, "fw")
+		if err == nil || !strings.Contains(err.Error(), tt.missing) {
+			t.Errorf("NewProject() error = %v, want %q", err, tt.missing)
+		}
+		err = DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user", Output: "todo", Port: ":8081", Transport: "http", Router: routerChi, LocalFW: "fw"})
+		if err == nil || !strings.Contains(err.Error(), tt.missing) {
+			t.Errorf("DecoupleModule() error = %v, want %q", err, tt.missing)
+		}
+		if _, err := os.Lstat("todo"); !os.IsNotExist(err) {
+			t.Fatalf("project was created without a local fw; stat error = %v", err)
+		}
+		writeFixture(t, filepath.Join("fw", filepath.FromSlash(tt.add)), "")
+	}
+	if err := checkLocalFW("fw", routerChi); err != nil {
+		t.Errorf("checkLocalFW() = %v, want nil for a complete checkout", err)
 	}
 }
 

@@ -28,7 +28,7 @@ type standIn struct {
 
 // clientFile returns the path of the stand-in's client in the new project.
 func (s standIn) clientFile() string {
-	return filepath.Join(moduleDir(s.names), s.Package+"_client.go")
+	return modulePrefix(s.names) + "_client.go"
 }
 
 // standInData fills the stand-in's templates.
@@ -99,18 +99,15 @@ func newStandIn(dir, transport string) (standIn, error) {
 	}
 	data.Imports = imports.declaration()
 
-	prefix := filepath.Join(moduleDir(m.names), m.Package)
-	files := []renderedFile{{path: prefix + "_service.go", content: contract}}
-	for _, file := range []struct{ suffix, tmpl string }{
+	prefix := modulePrefix(m.names)
+	files, err := renderAll(prefix, []fileTemplate{
 		{"_client.go", standInClientTmpl},
 		{"_module.go", standInModuleTmpl},
-	} {
-		rendered, err := render(prefix+file.suffix, file.tmpl, data)
-		if err != nil {
-			return standIn{}, err
-		}
-		files = append(files, rendered)
+	}, data)
+	if err != nil {
+		return standIn{}, err
 	}
+	files = slices.Insert(files, 0, renderedFile{path: prefix + "_service.go", content: contract})
 	if err := checkGenerated(files); err != nil {
 		return standIn{}, err
 	}
@@ -167,7 +164,7 @@ func findMissingUses(dir, moduleName string, standIns []standIn) ([]missingUse, 
 				declared[name] = true
 			}
 		}
-		packages[moduleName+"/internal/modules/"+s.Dir] = standInPackage{name: s.Package, declared: declared}
+		packages[moduleImportPath(moduleName, s.Dir)] = standInPackage{name: s.Package, declared: declared}
 	}
 
 	files, err := readGoTree(dir)
