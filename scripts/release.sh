@@ -2,8 +2,8 @@
 # Tags a release of every fw module at HEAD, all with one version, and
 # prints the commands that push the tags. It doesn't push.
 #
-# Before a release, name its section of CHANGELOG.md after the version, and
-# make the adapters and the gRPC transport require that version of fw.
+# Before a release, make the adapters and the gRPC transport require that
+# version of fw.
 #
 #   scripts/release.sh v1.0.0
 #   scripts/release.sh v1.0.0-rc.1
@@ -19,7 +19,6 @@ if [[ -n "$(git status --porcelain)" ]]; then
 	echo "the working tree has uncommitted changes" >&2
 	exit 1
 fi
-scripts/release-notes.sh "$version" >/dev/null
 
 export GOWORK=off # with a go.work file, go list -m names every module
 fw=$(go list -m)

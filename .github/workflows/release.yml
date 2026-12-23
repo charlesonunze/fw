@@ -84,13 +84,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Publish the version's changelog section
+      - name: Publish the pull requests merged since the last version
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           # A release candidate has a hyphen, as in v1.0.0-rc.1.
           PRERELEASE: ${{ contains(github.ref_name, '-') }}
         run: |
-          scripts/release-notes.sh "$TAG" > notes.md
-          gh release create "$TAG" --verify-tag --title "fw $TAG" --notes-file notes.md --prerelease="$PRERELEASE"
+          # On its own, GitHub can start the list at another module's tag.
+          last=$(gh release list --exclude-pre-releases --json tagName --jq 'map(.tagName | select(startswith("v")))[0]')
+          gh release create "$TAG" --verify-tag --title "fw $TAG" --generate-notes --notes-start-tag "$last" --prerelease="$PRERELEASE"
