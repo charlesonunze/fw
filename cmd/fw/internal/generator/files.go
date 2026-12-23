@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -10,14 +11,33 @@ import (
 
 // createFiles writes files under dir, refusing to overwrite one that exists,
 // and prints a line to w for each.
-func createFiles(w io.Writer, dir string, files ...renderedFile) error {
+func createFiles(w io.Writer, dir string, files ...*projectFile) error {
 	for _, file := range files {
-		if err := writeFileExclusive(filepath.Join(dir, file.path), file.content, 0o644); err != nil {
+		if err := file.write(dir); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "  create %s\n", file.path)
 	}
 	return nil
+}
+
+// write creates the file under dir, refusing to overwrite one that exists.
+func (f *projectFile) write(dir string) error {
+	return writeFileExclusive(filepath.Join(dir, f.path), f.content, cmp.Or(f.mode, 0o644))
+}
+
+// copyFile copies the file at path to the same path under dir, with its
+// permissions.
+func copyFile(path, dir string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return writeFileExclusive(filepath.Join(dir, path), content, info.Mode().Perm())
 }
 
 // writeFileExclusive creates a file and the directories above it. If the

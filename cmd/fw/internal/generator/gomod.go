@@ -57,6 +57,6 @@ func readGoVersion(path string) (string, error) {
 }
 
 // newGoMod returns a go.mod file that requires nothing yet.
-func newGoMod(modulePath, goVersion string) renderedFile {
-	return renderedFile{path: "go.mod", content: fmt.Appendf(nil, "module %s\n\ngo %s\n", modulePath, goVersion)}
+func newGoMod(modulePath, goVersion string) *projectFile {
+	return &projectFile{path: "go.mod", content: fmt.Appendf(nil, "module %s\n\ngo %s\n", modulePath, goVersion)}
 }

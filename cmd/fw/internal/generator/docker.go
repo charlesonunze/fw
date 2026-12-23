@@ -29,7 +29,7 @@ func writeDockerFiles(w io.Writer, dir, port string) error {
 	if err != nil {
 		return err
 	}
-	return createFiles(w, dir, dockerfile, renderedFile{path: ".dockerignore", content: []byte(dockerignore)})
+	return createFiles(w, dir, dockerfile, &projectFile{path: ".dockerignore", content: []byte(dockerignore)})
 }
 
 // dockerfileTmpl builds a static binary and runs it as the non-root user of

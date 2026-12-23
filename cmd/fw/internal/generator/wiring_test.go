@@ -27,6 +27,9 @@ func TestModulesFileContentIsFormatted(t *testing.T) {
 func TestNewModuleAddsItselfToTheModulesFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, modulesFile, modulesFileContent)
+	if err := os.Chmod(modulesFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, name := range []string{"order-item", "category"} {
 		var output bytes.Buffer
@@ -66,6 +69,39 @@ func All() []fw.Module {
 `
 	if string(content) != want {
 		t.Fatalf("modules.go =\n%s\nwant\n%s", content, want)
+	}
+	info, err := os.Stat(modulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("modules.go permissions = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestNewModuleLeavesAModulesFileThatListsIt(t *testing.T) {
+	const content = `package modules
+
+import (
+	"github.com/charlesonunze/fw"
+
+	"example.com/app/internal/modules/user"
+)
+
+func All() []fw.Module { return []fw.Module{user.New()} }
+`
+	t.Chdir(t.TempDir())
+	writeFixture(t, modulesFile, content)
+
+	var output bytes.Buffer
+	if err := NewModule(&output, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+		t.Fatalf("NewModule() error = %v", err)
+	}
+	if strings.Contains(output.String(), "modules.go") {
+		t.Errorf("output mentions the modules file, which needs no change:\n%s", output.String())
+	}
+	if got, err := os.ReadFile(modulesFile); err != nil || string(got) != content {
+		t.Fatalf("modules.go changed to %q (error %v)", got, err)
 	}
 }
 
@@ -118,6 +154,7 @@ func All() []fw.Module { return []fw.Module{payment.New()} }
 `,
 			wantImports: []string{fwImportPath, importPath, "example.com/app/internal/modules/payment"},
 			wantList:    []string{"payment.New()", "orderitem.New()"},
+			wantKept:    []string{"[]fw.Module{\n\t\tpayment.New(),\n\t\torderitem.New(),\n\t}"},
 		},
 		{
 			name: "one line with a trailing comma",

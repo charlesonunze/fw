@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -28,14 +29,7 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 	if err != nil {
 		return err
 	}
-	if err := checkTransportAbsent(m, config.Transport); err != nil {
-		return err
-	}
-	if err := checkTransportNeeds(m); err != nil {
-		return err
-	}
-	tests, err := readGoDir(moduleDir(m.Dir), true)
-	if err != nil {
+	if err := cmp.Or(checkTransportAbsent(m, config.Transport), checkTransportNeeds(m)); err != nil {
 		return err
 	}
 	if config.Transport == ModuleTransportGRPC {
@@ -44,25 +38,12 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		}
 	}
 
-	n := m.names
-	data := templateData{names: n, ModulePath: modPath}
-	template := transportTemplate(config.Transport, router)
-	handler, err := render(modulePrefix(n)+template.suffix, template.tmpl, data)
+	data := templateData{names: m.names, ModulePath: modPath}
+	handler, err := renderHandler(m, transportTemplate(config.Transport, router), data)
 	if err != nil {
-		return err
+		return fmt.Errorf("can't add %s to module %q: %w", transportLabel(config.Transport), m.Kebab, err)
 	}
-	refuse := fmt.Sprintf("can't add %s to module %q", transportLabel(config.Transport), n.Kebab)
-	if err := checkAbsent(handler.path, fmt.Errorf("%s: %s already exists", refuse, handler.path)); err != nil {
-		return err
-	}
-	var files []renderedFile
-	for _, file := range slices.Concat(m.files, tests) {
-		files = append(files, renderedFile{path: file.path, content: file.content})
-	}
-	if err := checkGenerated(append(files, handler)); err != nil {
-		return fmt.Errorf("%s: %w", refuse, err)
-	}
-	var proto renderedFile
+	var proto *projectFile
 	if config.Transport == ModuleTransportGRPC {
 		if proto, err = renderProto(data); err != nil {
 			return err
@@ -78,17 +59,40 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		}
 	}()
 	if config.Transport == ModuleTransportGRPC {
-		if err = writeProto(w, proto, modPath); err != nil {
+		if err := writeProto(w, proto, modPath); err != nil {
 			return err
 		}
 		requireGRPCTransport(w)
-		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", n.Kebab, n.Package, n.Pascal)
-		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
-		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", m.Kebab, m.Package, m.Pascal)
+		printGRPCSteps(w)
 		return nil
 	}
-	fmt.Fprintf(w, "\nModule %q now serves HTTP at /%s\n\n", n.Kebab, n.Kebab)
+	fmt.Fprintf(w, "\nModule %q now serves HTTP at /%s\n\n", m.Kebab, m.Kebab)
 	return nil
+}
+
+// printGRPCSteps says what's left to do once a module serves gRPC.
+func printGRPCSteps(w io.Writer) {
+	fmt.Fprintf(w, "Ensure cmd/main.go configures a %s transport.\n", grpcTransportModule)
+	fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+}
+
+// renderHandler renders the file that serves m over a transport. It refuses
+// one that exists, and one that declares a name the module's own files, or
+// their tests, declare already.
+func renderHandler(m *moduleSource, template fileTemplate, data templateData) (*projectFile, error) {
+	handler, err := render(modulePrefix(m.names)+template.suffix, template.tmpl, data)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAbsent(handler.path, fmt.Errorf("%s already exists", handler.path)); err != nil {
+		return nil, err
+	}
+	tests, err := readGoDir(moduleDir(m.Dir), true)
+	if err != nil {
+		return nil, err
+	}
+	return handler, checkGenerated(slices.Concat(m.files, tests, []*projectFile{handler}))
 }
 
 func transportLabel(transport string) string {
@@ -161,9 +165,7 @@ func checkTransportNeeds(m *moduleSource) error {
 		}
 	}
 
-	if !slices.ContainsFunc(m.files, func(file *sourceFile) bool {
-		return slices.Contains(packageDeclarations(file.syntax), "ErrNotFound")
-	}) {
+	if !declares(m.files, "ErrNotFound") {
 		return fmt.Errorf("module %q declares no ErrNotFound, which the new file checks for: add var ErrNotFound = errors.New(%q)", m.Kebab, m.Kebab+" not found")
 	}
 	return nil

@@ -101,6 +101,11 @@ func moduleImportPath(modPath, dir string) string {
 	return modPath + "/internal/modules/" + dir
 }
 
+// underPath reports whether path is root, or something below it.
+func underPath(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
 // moduleNames returns the names of the module in internal/modules/<dir>,
 // whose package is pkg. The rest come from entity, the type its Service
 // creates, which is what generated files use. A module without one gets a

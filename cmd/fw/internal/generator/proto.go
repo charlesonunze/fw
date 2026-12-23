@@ -43,15 +43,15 @@ func NewProto(w io.Writer, name, modPath string) error {
 // if the module has a proto file, there or in proto/orderitem.proto, where
 // fw v0.5 put it, because a second one would generate the same Go code
 // again.
-func renderProto(data templateData) (renderedFile, error) {
+func renderProto(data templateData) (*projectFile, error) {
 	name := data.Package + ".proto"
 	path := filepath.Join("proto", data.Package, "v1", name)
 	if err := validateLocalDirectoryPath(filepath.Dir(path)); err != nil {
-		return renderedFile{}, err
+		return nil, err
 	}
 	for _, path := range []string{path, filepath.Join("proto", name)} {
 		if err := checkAbsent(path, fmt.Errorf("proto file %q already exists", path)); err != nil {
-			return renderedFile{}, err
+			return nil, err
 		}
 	}
 	return render(path, protoFileTmpl, data)
@@ -60,7 +60,7 @@ func renderProto(data templateData) (renderedFile, error) {
 // writeProto writes a rendered proto file and generates its Go code. If
 // either step fails, it removes the proto file again, and the directories it
 // was written into if nothing else is in them.
-func writeProto(w io.Writer, proto renderedFile, modPath string) (err error) {
+func writeProto(w io.Writer, proto *projectFile, modPath string) (err error) {
 	if err := createFiles(w, "", proto); err != nil {
 		return err
 	}
@@ -92,56 +92,55 @@ func removeProtoOnError(path string, result *error) {
 // belongs to another module, such as a vendored google/api file, is
 // skipped.
 func GenerateProto(w io.Writer, modPath string) error {
-	if err := validateLocalDirectoryPath("proto"); err != nil {
-		return err
-	}
-	type target struct{ file, dir string }
-	var targets []target
-	err := filepath.WalkDir("proto", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() || filepath.Ext(path) != ".proto" {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return fmt.Errorf("refuse to generate from non-regular proto file %q", path)
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("read proto file %q: %w", path, err)
-		}
-		importPath := goPackagePath(content)
-		dir, inModule := strings.CutPrefix(importPath, modPath+"/")
-		switch {
-		case importPath == "":
-			fmt.Fprintf(w, "  skip   %s: it has no go_package option\n", path)
-		case !inModule:
-			fmt.Fprintf(w, "  skip   %s: its Go package %s isn't in %s\n", path, importPath, modPath)
-		default:
-			targets = append(targets, target{file: path, dir: dir})
-		}
-		return nil
-	})
+	protos, err := readProtos()
 	if errors.Is(err, fs.ErrNotExist) {
 		return errors.New("no proto directory: run 'fw gen proto <module>' to create a proto file")
 	}
 	if err != nil {
 		return fmt.Errorf("find proto files: %w", err)
 	}
-	if len(targets) == 0 {
+	var files, dirs []string // each file, and the directory its code goes to
+	for _, proto := range protos {
+		importPath := goPackagePath(proto.content)
+		dir, inModule := strings.CutPrefix(importPath, modPath+"/")
+		switch {
+		case importPath == "":
+			fmt.Fprintf(w, "  skip   %s: it has no go_package option\n", proto.path)
+		case !inModule:
+			fmt.Fprintf(w, "  skip   %s: its Go package %s isn't in %s\n", proto.path, importPath, modPath)
+		default:
+			files = append(files, proto.path)
+			dirs = append(dirs, dir)
+		}
+	}
+	if len(files) == 0 {
 		return fmt.Errorf("no .proto files under proto/ have a go_package in %s", modPath)
 	}
 	if err := checkProtoTools(); err != nil {
 		return err
 	}
-
-	files := make([]string, 0, len(targets))
-	for _, target := range targets {
-		fmt.Fprintf(w, "  gen    %s → %s/\n", target.file, target.dir)
-		files = append(files, target.file)
+	for i, file := range files {
+		fmt.Fprintf(w, "  gen    %s → %s/\n", file, dirs[i])
 	}
 	return runProtoc(w, modPath, files)
+}
+
+// readProtos reads the .proto files under proto/. If there's no such
+// directory, the error is an fs.ErrNotExist.
+func readProtos() ([]*projectFile, error) {
+	if err := validateLocalDirectoryPath("proto"); err != nil {
+		return nil, err
+	}
+	var protos []*projectFile
+	err := filepath.WalkDir("proto", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || filepath.Ext(path) != ".proto" {
+			return err
+		}
+		proto, err := readFile(path, entry)
+		protos = append(protos, proto)
+		return err
+	})
+	return protos, err
 }
 
 // goPackagePattern matches a proto file's go_package option, as

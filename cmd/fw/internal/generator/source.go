@@ -10,6 +10,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,21 +18,25 @@ import (
 // moduleSource is the code of a module in internal/modules.
 type moduleSource struct {
 	names
-	files []*sourceFile       // its package's files, apart from its tests
+	files []*projectFile      // its package's files, apart from its tests
 	types map[string]typeDecl // the types they declare, by name
 }
 
-// sourceFile is a Go file, parsed.
-type sourceFile struct {
+// projectFile is a file of a project, in memory: one that fw read, or one
+// that it's about to write.
+type projectFile struct {
 	path    string
 	content []byte
-	fset    *token.FileSet
-	syntax  *ast.File
+	mode    fs.FileMode // its permissions, or 0 for the usual 0o644
+
+	// Only a Go file has these.
+	fset   *token.FileSet
+	syntax *ast.File
 }
 
 // typeDecl is a type declaration, and the file it's in.
 type typeDecl struct {
-	file *sourceFile
+	file *projectFile
 	spec *ast.TypeSpec
 }
 
@@ -128,8 +133,8 @@ func (m *moduleSource) interfaceNamed(name string) (*ast.InterfaceType, bool) {
 
 // functions yields the functions and methods that the module's package
 // declares, each with its file.
-func (m *moduleSource) functions() iter.Seq2[*sourceFile, *ast.FuncDecl] {
-	return func(yield func(*sourceFile, *ast.FuncDecl) bool) {
+func (m *moduleSource) functions() iter.Seq2[*projectFile, *ast.FuncDecl] {
+	return func(yield func(*projectFile, *ast.FuncDecl) bool) {
 		for _, file := range m.files {
 			for _, decl := range file.syntax.Decls {
 				if function, ok := decl.(*ast.FuncDecl); ok && !yield(file, function) {
@@ -141,18 +146,18 @@ func (m *moduleSource) functions() iter.Seq2[*sourceFile, *ast.FuncDecl] {
 }
 
 // readGoDir reads the Go files directly in dir, either its tests or the rest.
-func readGoDir(dir string, tests bool) ([]*sourceFile, error) {
+func readGoDir(dir string, tests bool) ([]*projectFile, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read module directory %s: %w", dir, err)
 	}
-	var files []*sourceFile
+	var files []*projectFile
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") != tests {
 			continue
 		}
-		file, err := readGoFile(filepath.Join(dir, name), entry)
+		file, err := readFile(filepath.Join(dir, name), entry)
 		if err != nil {
 			return nil, err
 		}
@@ -161,49 +166,80 @@ func readGoDir(dir string, tests bool) ([]*sourceFile, error) {
 	return files, nil
 }
 
-// readGoTree reads the Go files in dir and its subdirectories.
-func readGoTree(dir string) ([]*sourceFile, error) {
-	var files []*sourceFile
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
+// readTree reads the Go files in dir and its subdirectories, and lists the
+// paths of the other files there.
+func readTree(dir string) (files []*projectFile, others []string, err error) {
+	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil || entry.IsDir():
 			return err
-		}
-		file, err := readGoFile(path, entry)
-		if err != nil {
+		case filepath.Ext(path) == ".go":
+			file, err := readFile(path, entry)
+			files = append(files, file)
 			return err
+		default:
+			others = append(others, path)
+			return checkRegular(path, entry)
 		}
-		files = append(files, file)
-		return nil
 	})
-	return files, err
+	return files, others, err
 }
 
-// readGoFile reads and parses the Go file at path. It refuses one that isn't
-// a regular file, such as a symlink.
-func readGoFile(path string, entry fs.DirEntry) (*sourceFile, error) {
-	if !entry.Type().IsRegular() {
-		return nil, fmt.Errorf("refuse to inspect non-regular Go file %s", path)
+// readFile reads the file at path, and parses it if it's a Go file.
+func readFile(path string, entry fs.DirEntry) (*projectFile, error) {
+	if err := checkRegular(path, entry); err != nil {
+		return nil, err
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return nil, err
 	}
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	file := &projectFile{path: path, content: content}
+	if filepath.Ext(path) == ".go" {
+		if file, err = parseGo(path, content); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+	}
+	file.mode = info.Mode().Perm()
+	return file, nil
+}
+
+// checkRegular refuses a symlink, which could lead out of the project, and
+// anything else that isn't a regular file.
+func checkRegular(path string, entry fs.DirEntry) error {
+	if !entry.Type().IsRegular() {
+		return fmt.Errorf("refuse to read non-regular file %s", path)
+	}
+	return nil
+}
+
+// parseGo returns the Go file with that path and content.
+func parseGo(path string, content []byte) (*projectFile, error) {
 	fset := token.NewFileSet()
 	syntax, err := parser.ParseFile(fset, path, content, parser.ParseComments)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, err
 	}
-	return &sourceFile{path: path, content: content, fset: fset, syntax: syntax}, nil
+	return &projectFile{path: path, content: content, fset: fset, syntax: syntax}, nil
+}
+
+// offset returns the place of pos in the file's content.
+func (f *projectFile) offset(pos token.Pos) int {
+	return f.fset.PositionFor(pos, false).Offset
 }
 
 // text returns the source between two positions.
-func (f *sourceFile) text(from, to token.Pos) string {
-	return string(f.content[f.fset.PositionFor(from, false).Offset:f.fset.PositionFor(to, false).Offset])
+func (f *projectFile) text(from, to token.Pos) string {
+	return string(f.content[f.offset(from):f.offset(to)])
 }
 
 // line returns the line of the file that pos is on, whatever its //line
 // comments say.
-func (f *sourceFile) line(pos token.Pos) int {
+func (f *projectFile) line(pos token.Pos) int {
 	return f.fset.PositionFor(pos, false).Line
 }
 
@@ -225,6 +261,13 @@ func typeName(expr ast.Expr) string {
 	default:
 		return ""
 	}
+}
+
+// declares reports whether one of files declares name in its package.
+func declares(files []*projectFile, name string) bool {
+	return slices.ContainsFunc(files, func(file *projectFile) bool {
+		return slices.Contains(packageDeclarations(file.syntax), name)
+	})
 }
 
 // importedPath returns the path that spec imports. A file that parses has

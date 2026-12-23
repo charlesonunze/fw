@@ -122,6 +122,14 @@ func TestGenerateProtoSkipsFilesItCantGenerate(t *testing.T) {
 	}
 }
 
+func TestGenerateProtoWithoutAProtoDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	err := GenerateProto(io.Discard, "example.com/app")
+	if err == nil || !strings.Contains(err.Error(), "run 'fw gen proto <module>' to create a proto file") {
+		t.Fatalf("GenerateProto() error = %v, want how to create a proto file", err)
+	}
+}
+
 func TestGenerateProtoRefusesANonRegularProtoFile(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "user.proto")
 	writeFixture(t, target, userProto)
@@ -135,7 +143,7 @@ func TestGenerateProtoRefusesANonRegularProtoFile(t *testing.T) {
 	}
 
 	err := GenerateProto(io.Discard, "example.com/app")
-	if err == nil || !strings.Contains(err.Error(), "refuse to generate from non-regular proto file") {
+	if err == nil || !strings.Contains(err.Error(), "refuse to read non-regular file") {
 		t.Fatalf("GenerateProto() error = %v, want a non-regular file error before the tool check", err)
 	}
 }

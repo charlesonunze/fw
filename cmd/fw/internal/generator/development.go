@@ -44,7 +44,7 @@ const projectGitignore = `# Air
 // EnsureAirConfig creates the Air configuration of the project in dir and
 // says so on w, unless the project has one.
 func EnsureAirConfig(w io.Writer, dir string) error {
-	err := createFiles(w, dir, renderedFile{path: AirConfigFile, content: []byte(airConfig)})
+	err := createFiles(w, dir, &projectFile{path: AirConfigFile, content: []byte(airConfig)})
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
@@ -55,5 +55,5 @@ func writeDevelopmentFiles(w io.Writer, dir string) error {
 	if err := EnsureAirConfig(w, dir); err != nil {
 		return err
 	}
-	return createFiles(w, dir, renderedFile{path: ".gitignore", content: []byte(projectGitignore)})
+	return createFiles(w, dir, &projectFile{path: ".gitignore", content: []byte(projectGitignore)})
 }

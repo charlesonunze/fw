@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/format"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
@@ -22,31 +21,25 @@ const (
 	kindService = "service"
 )
 
-// renderedFile is a generated file held in memory until every check passes.
-type renderedFile struct {
-	path    string
-	content []byte
-}
-
 // render executes tmpl with data. Go source is formatted, which also proves
 // that it parses.
-func render(path, tmpl string, data any) (renderedFile, error) {
+func render(path, tmpl string, data any) (*projectFile, error) {
 	t, err := template.New(filepath.Base(path)).Parse(tmpl)
 	if err != nil {
-		return renderedFile{}, fmt.Errorf("parse template for %s: %w", path, err)
+		return nil, fmt.Errorf("parse template for %s: %w", path, err)
 	}
 	var content bytes.Buffer
 	if err := t.Execute(&content, data); err != nil {
-		return renderedFile{}, fmt.Errorf("render template for %s: %w", path, err)
+		return nil, fmt.Errorf("render template for %s: %w", path, err)
 	}
 	if filepath.Ext(path) != ".go" {
-		return renderedFile{path: path, content: content.Bytes()}, nil
+		return &projectFile{path: path, content: content.Bytes()}, nil
 	}
 	formatted, err := format.Source(content.Bytes())
 	if err != nil {
-		return renderedFile{}, fmt.Errorf("format generated %s: %w", path, err)
+		return nil, fmt.Errorf("format generated %s: %w", path, err)
 	}
-	return renderedFile{path: path, content: formatted}, nil
+	return parseGo(path, formatted)
 }
 
 // fileTemplate is a template for one file of a package, and what the file's
@@ -58,8 +51,8 @@ type fileTemplate struct {
 
 // renderAll renders each template with data. A file's path is prefix, such
 // as internal/modules/user/user, and the template's suffix.
-func renderAll(prefix string, templates []fileTemplate, data any) ([]renderedFile, error) {
-	files := make([]renderedFile, 0, len(templates))
+func renderAll(prefix string, templates []fileTemplate, data any) ([]*projectFile, error) {
+	files := make([]*projectFile, 0, len(templates))
 	for _, t := range templates {
 		file, err := render(prefix+t.suffix, t.tmpl, data)
 		if err != nil {
@@ -133,19 +126,14 @@ func checkNewName(input string, n names, modPath, kind string) error {
 func mainNames() (map[string]bool, error) {
 	reserved := map[string]bool{"fwgrpc": true, "grpc": true}
 	for _, router := range []string{routerChi, routerGin} {
-		data := projectData{ModulePath: "example.com/app", Router: router}
-		rendered, err := render(filepath.Join("cmd", "main.go"), projectMainTmpl, data)
+		main, err := render("main.go", projectMainTmpl, projectData{ModulePath: "example.com/app", Router: router})
 		if err != nil {
 			return nil, err
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
-		if err != nil {
-			return nil, fmt.Errorf("parse the main.go template: %w", err)
-		}
-		for _, spec := range file.Imports {
+		for _, spec := range main.syntax.Imports {
 			reserved[importName(spec)] = true
 		}
-		for name := range declaredNames(file) {
+		for name := range declaredNames(main.syntax) {
 			reserved[name] = true
 		}
 	}
@@ -207,75 +195,55 @@ func declaredNames(file *ast.File) map[string]bool {
 // checkHiddenImports reports a generated file that declares the name of one
 // of its imports, such as a test variable named like the package it tests.
 // The declaration would hide the import.
-func checkHiddenImports(files []renderedFile) error {
-	for _, rendered := range files {
-		if filepath.Ext(rendered.path) != ".go" {
-			continue
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", rendered.path, err)
-		}
-		declared := declaredNames(file)
-		for _, spec := range file.Imports {
+func checkHiddenImports(files []*projectFile) error {
+	for _, file := range files {
+		declared := declaredNames(file.syntax)
+		for _, spec := range file.syntax.Imports {
 			if name := importName(spec); declared[name] {
-				return fmt.Errorf("%s would declare %s, which hides its import of %s", filepath.Base(rendered.path), name, spec.Path.Value)
+				return fmt.Errorf("%s would declare %s, which hides its import of %s", filepath.Base(file.path), name, spec.Path.Value)
 			}
 		}
 	}
 	return nil
 }
 
-// checkGenerated parses the Go files of one or more packages and reports an
-// identifier declared twice in a package, two imports under one name in a
-// file, or an import whose name its package also declares. Callers include
-// the files a later command could add, so a name that works now keeps
-// working, and a module's own files when they add to it.
-func checkGenerated(files []renderedFile) error {
-	type parsedFile struct {
-		path string
-		file *ast.File
-	}
-	var parsed []parsedFile
-	declared := map[string]map[string]string{}
-	for _, rendered := range files {
-		if filepath.Ext(rendered.path) != ".go" {
-			continue
+// checkGenerated reports an identifier that a package of files declares
+// twice, two imports under one name in a file, or an import whose name its
+// package also declares. Callers include the files a later command could add,
+// so a name that works now keeps working, and a module's own files when they
+// add to it.
+func checkGenerated(files []*projectFile) error {
+	declared := map[string]map[string]string{} // by package and name, the file
+	for _, file := range files {
+		pkg := file.syntax.Name.Name
+		if declared[pkg] == nil {
+			declared[pkg] = map[string]string{}
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", rendered.path, err)
-		}
-		parsed = append(parsed, parsedFile{path: rendered.path, file: file})
-		inPackage := declared[file.Name.Name]
-		if inPackage == nil {
-			inPackage = map[string]string{}
-			declared[file.Name.Name] = inPackage
-		}
-		for _, name := range packageDeclarations(file) {
-			if other, ok := inPackage[name]; ok {
+		for _, name := range packageDeclarations(file.syntax) {
+			if other, ok := declared[pkg][name]; ok {
 				return fmt.Errorf(
 					"package %s would declare %s twice, in %s and %s",
-					file.Name.Name, name, filepath.Base(other), filepath.Base(rendered.path),
+					pkg, name, filepath.Base(other), filepath.Base(file.path),
 				)
 			}
-			inPackage[name] = rendered.path
+			declared[pkg][name] = file.path
 		}
 	}
-	for _, p := range parsed {
+	for _, file := range files {
+		pkg := file.syntax.Name.Name
 		imported := map[string]string{}
-		for _, spec := range p.file.Imports {
+		for _, spec := range file.syntax.Imports {
 			name := importName(spec)
 			if name == "_" || name == "." {
 				continue
 			}
 			path := importedPath(spec)
 			if other, ok := imported[name]; ok {
-				return fmt.Errorf("%s would import %s and %s under one name, %s", filepath.Base(p.path), other, path, name)
+				return fmt.Errorf("%s would import %s and %s under one name, %s", filepath.Base(file.path), other, path, name)
 			}
 			imported[name] = path
-			if _, ok := declared[p.file.Name.Name][name]; ok {
-				return fmt.Errorf("%s would import %s as %s, which package %s also declares", filepath.Base(p.path), path, name, p.file.Name.Name)
+			if _, ok := declared[pkg][name]; ok {
+				return fmt.Errorf("%s would import %s as %s, which package %s also declares", filepath.Base(file.path), path, name, pkg)
 			}
 		}
 	}

@@ -199,7 +199,11 @@ func TestCheckGeneratedRejectsClashingImports(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkGenerated([]renderedFile{{path: "user_test.go", content: []byte(tt.source)}})
+			file, err := parseGo("user_test.go", []byte(tt.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = checkGenerated([]*projectFile{file})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("checkGenerated() error = %v, want %q", err, tt.want)
 			}

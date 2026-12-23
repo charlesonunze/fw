@@ -16,7 +16,7 @@ func TestCreateFilesRefusesToOverwrite(t *testing.T) {
 	writeFixture(t, path, "original")
 
 	var out bytes.Buffer
-	err := createFiles(&out, dir, renderedFile{path: "generated.go", content: []byte("replacement")})
+	err := createFiles(&out, dir, &projectFile{path: "generated.go", content: []byte("replacement")})
 	if !errors.Is(err, os.ErrExist) {
 		t.Fatalf("createFiles() error = %v, want os.ErrExist", err)
 	}

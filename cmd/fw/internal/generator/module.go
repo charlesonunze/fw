@@ -2,7 +2,6 @@ package generator
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -36,8 +35,7 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 	}
 	var router string
 	if transport == ModuleTransportHTTP {
-		router, err = ResolveRouter(".", config.Router)
-		if err != nil {
+		if router, err = ResolveRouter(".", config.Router); err != nil {
 			return err
 		}
 	}
@@ -58,29 +56,16 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 	if err != nil {
 		return err
 	}
-	var proto renderedFile
+	var proto *projectFile
 	if transport == ModuleTransportGRPC {
 		if proto, err = renderProto(data); err != nil {
 			return err
 		}
 	}
 
-	// Add the module to the modules file in memory, so a file that fw can't
-	// update is known before anything is written.
+	// If fw can't add the module to the modules file, unlisted says why.
 	importPath := moduleImportPath(modPath, n.Dir)
-	existing, err := readModulesFile()
-	if err != nil {
-		return err
-	}
-	var listed []byte  // the modules file with the module added
-	var unlisted error // why fw can't add the module to it
-	switch {
-	case existing == nil:
-	case !existing.regular:
-		unlisted = errors.New("it isn't a regular file")
-	default:
-		listed, unlisted = addToModulesFile(existing.content, importPath, n.Package)
-	}
+	modules, unlisted := listModule(importPath, n.Package)
 
 	base := moduleDir(n.Dir)
 	if err := validateLocalDirectoryPath(filepath.Dir(base)); err != nil {
@@ -90,20 +75,20 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		return err
 	}
 	defer cleanupGeneratedDir(base, &err)
-	if err = createFiles(w, "", files...); err != nil {
+	if err := createFiles(w, "", files...); err != nil {
 		return err
 	}
 	if transport == ModuleTransportGRPC {
-		if err = writeProto(w, proto, modPath); err != nil {
+		if err := writeProto(w, proto, modPath); err != nil {
 			return err
 		}
 		defer removeProtoOnError(proto.path, &err)
 	}
-	if listed != nil {
-		fmt.Fprintf(w, "  update %s\n", modulesFile)
-		if err = writeFileAtomic(modulesFile, listed, existing.mode); err != nil {
+	if unlisted == nil {
+		if err := writeFileAtomic(modules.path, modules.content, modules.mode.Perm()); err != nil {
 			return err
 		}
+		fmt.Fprintf(w, "  update %s\n", modules.path)
 	}
 	if transport == ModuleTransportGRPC {
 		requireGRPCTransport(w)
@@ -115,21 +100,10 @@ func NewModule(w io.Writer, name, modPath string, config ModuleConfig) (err erro
 		fmt.Fprintf(w, ", route /%s", n.Kebab)
 	}
 	fmt.Fprintf(w, "\n\n")
-	switch {
-	case existing == nil:
-		fmt.Fprintf(w, "Don't forget to register it in cmd/main.go:\n\n")
-		fmt.Fprintf(w, "  import %q\n\n", importPath)
-		fmt.Fprintf(w, "  app.RegisterModules(\n    %s.New(),\n  )\n\n", n.Package)
-	case unlisted != nil && !errors.Is(unlisted, errAlreadyImported):
-		fmt.Fprintf(w, "fw couldn't add it to %s, because %v. Add it by hand:\n\n", modulesFile, unlisted)
-		fmt.Fprintf(w, "  import %q\n\n", importPath)
-		fmt.Fprintf(w, "  %s.New(),\n\n", n.Package)
-	}
+	printRegistration(w, importPath, n.Package, unlisted)
 	if transport == ModuleTransportGRPC {
-		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
-		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+		printGRPCSteps(w)
 	}
-
 	return nil
 }
 
@@ -163,7 +137,7 @@ func transportTemplate(transport, router string) fileTemplate {
 }
 
 // renderModuleFiles renders a module's files in memory.
-func renderModuleFiles(data templateData, templates []fileTemplate) ([]renderedFile, error) {
+func renderModuleFiles(data templateData, templates []fileTemplate) ([]*projectFile, error) {
 	return renderAll(modulePrefix(data.names), templates, data)
 }
 

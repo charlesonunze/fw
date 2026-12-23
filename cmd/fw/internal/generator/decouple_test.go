@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -202,12 +203,17 @@ func TestDetectDepsSupportsFlatModules(t *testing.T) {
 	writeFixture(t, filepath.Join("internal", "modules", "order", "order_service.go"), `package order
 
 import (
-	"example.com/app/internal/modules/inventory"
 	"example.com/app/internal/modules/user"
+	"example.com/app/internal/modules/inventory"
+	"example.com/app/internal/modules/order/pb"
 )
 `)
+	writeFixture(t, filepath.Join("internal", "modules", "order", "nested", "nested.go"), `package nested
 
-	got, err := detectDeps("order", "example.com/app")
+import "example.com/app/internal/modules/user"
+`)
+
+	got, err := readDeps("order")
 	if err != nil {
 		t.Fatalf("detectDeps() error = %v", err)
 	}
@@ -231,7 +237,7 @@ import (
 )
 `)
 
-	got, err := detectDeps("order", "example.com/app")
+	got, err := readDeps("order")
 	if err != nil {
 		t.Fatalf("detectDeps() error = %v", err)
 	}
@@ -248,60 +254,61 @@ func TestDetectDepsRejectsUnsafeModuleName(t *testing.T) {
 import _ "example.com/app/internal/modules/../outside"
 `)
 
-	_, err := detectDeps("order", "example.com/app")
+	_, err := readDeps("order")
 	if err == nil || !strings.Contains(err.Error(), `invalid import "example.com/app/internal/modules/../outside"`) {
 		t.Fatalf("detectDeps() error = %v, want invalid import error", err)
 	}
 }
 
-func TestRestructureModuleKeepsTheModuleDirectory(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	source := filepath.Join("internal", "modules", "order", "order_grpc.go")
-	writeFixture(t, source, `package order
-
-import "example.com/app/internal/modules/order/pb"
-`)
-
-	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
-		t.Fatalf("restructureModule() error = %v", err)
-	}
-
-	generated := filepath.Join(output, "internal", "modules", "order", "order_grpc.go")
-	content, err := os.ReadFile(generated)
+// readDeps returns the modules of example.com/app that module imports.
+func readDeps(module string) ([]string, error) {
+	files, _, err := readTree(moduleDir(module))
 	if err != nil {
-		t.Fatalf("ReadFile(%q) error = %v", generated, err)
+		return nil, err
 	}
-	if !strings.Contains(string(content), `"order-service/internal/modules/order/pb"`) {
-		t.Errorf("generated import was not rewritten:\\n%s", content)
-	}
+	return detectDeps(files, "example.com/app", module)
 }
 
-func TestRestructureModuleOnlyRewritesImports(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	source := filepath.Join("internal", "modules", "order", "order_service.go")
-	writeFixture(t, source, `package order
-
-import _ "example.com/app/internal/modules/order/pb"
-
-const documentation = "example.com/app/internal/modules/order/pb"
-`)
-
-	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
-		t.Fatalf("restructureModule() error = %v", err)
+func TestMoveImports(t *testing.T) {
+	p := decoupledProject{
+		DecoupleConfig: DecoupleConfig{ModulePath: "order-service"},
+		source:         "example.com/app",
+		module:         names{Dir: "order"},
+		standIns:       []standIn{{names: names{Dir: "user"}}},
 	}
-	content, err := os.ReadFile(filepath.Join(output, "internal", "modules", "order", "order_service.go"))
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	if !strings.Contains(string(content), `import _ "order-service/internal/modules/order/pb"`) {
-		t.Errorf("generated import was not rewritten:\n%s", content)
-	}
-	if !strings.Contains(string(content), `const documentation = "example.com/app/internal/modules/order/pb"`) {
-		t.Errorf("non-import string was unexpectedly rewritten:\n%s", content)
+	path := filepath.Join("internal", "modules", "order", "order_grpc.go")
+	for _, tt := range []struct{ name, imported, want string }{
+		{"own package", "example.com/app/internal/modules/order", "order-service/internal/modules/order"},
+		{"own subpackage", "example.com/app/internal/modules/order/pb", "order-service/internal/modules/order/pb"},
+		{"stand-in", "example.com/app/internal/modules/user", "order-service/internal/modules/user"},
+		{"stand-in's subpackage", "example.com/app/internal/modules/user/pb", "example.com/app/internal/modules/user/pb"},
+		{"module without a stand-in", "example.com/app/internal/modules/ledger", "example.com/app/internal/modules/ledger"},
+		{"longer name", "example.com/app/internal/modules/orders", "example.com/app/internal/modules/orders"},
+		{"shared package", "example.com/app/internal/database", "example.com/app/internal/database"},
+		{"other project", "example.com/other/internal/modules/order", "example.com/other/internal/modules/order"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := fmt.Sprintf("package order\n\nimport _ %q\n\nconst documentation = %q\n", tt.imported, tt.imported)
+			file, err := parseGo(path, []byte(source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.mode = 0o600
+			moved, err := p.moveImports(file)
+			if err != nil {
+				t.Fatalf("moveImports() error = %v", err)
+			}
+			want := fmt.Sprintf("package order\n\nimport _ %q\n\nconst documentation = %q\n", tt.want, tt.imported)
+			if string(moved.content) != want {
+				t.Errorf("content = %s, want %s", moved.content, want)
+			}
+			if moved.path != path || moved.mode != 0o600 {
+				t.Errorf("moved to %s with permissions %o, want %s and 600", moved.path, moved.mode, path)
+			}
+			if got := importedPath(moved.syntax.Imports[0]); got != tt.want {
+				t.Errorf("parsed import = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 

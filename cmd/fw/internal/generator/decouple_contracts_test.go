@@ -126,13 +126,18 @@ func New() *Module { return &Module{} }
 	}
 }
 
-func TestRestructureModulePreservesAssets(t *testing.T) {
+func TestDecoupleModulePreservesFiles(t *testing.T) {
 	t.Chdir(t.TempDir())
+	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+		t.Fatal(err)
+	}
 	files := map[string]string{
-		"user.go":                 "package user\n",
 		"templates/welcome.html":  "<h1>Welcome</h1>\n",
 		"migrations/001_init.sql": "CREATE TABLE users (id text);\n",
 		"testdata/payload.bin":    "\x00\x01\xff",
+		"user_kept.go":            "package user\n\nvar  unformatted = 1\n",
+		"user_moved.go":           "package user\n\nimport _ \"example.com/app/internal/modules/user/pb\"\n",
 	}
 	for path, content := range files {
 		path := filepath.Join("internal/modules/user", path)
@@ -141,9 +146,10 @@ func TestRestructureModulePreservesAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := restructureModule("user", "example.com/app", "user-service", "output", nil); err != nil {
+	if err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
 		t.Fatal(err)
 	}
+	files["user_moved.go"] = "package user\n\nimport _ \"example.com/user-service/internal/modules/user/pb\"\n"
 	for path, want := range files {
 		path := filepath.Join("output/internal/modules/user", path)
 		got, err := os.ReadFile(path)

@@ -53,7 +53,7 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 	if err != nil {
 		return err
 	}
-	modules := renderedFile{path: filepath.Join(name, modulesFile), content: []byte(modulesFileContent)}
+	modules := &projectFile{path: filepath.Join(name, modulesFile), content: []byte(modulesFileContent)}
 
 	if err := createGeneratedDir(name); err != nil {
 		return err

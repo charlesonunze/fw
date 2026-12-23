@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,9 +11,9 @@ import (
 	"testing"
 )
 
-func TestFindSourceImports(t *testing.T) {
+func TestSourceImports(t *testing.T) {
 	t.Chdir(t.TempDir())
-	writeFixture(t, "output/internal/service.go", `package service
+	writeFixture(t, "internal/service.go", `package service
 
 import (
 	db "example.com/app/internal/database"
@@ -28,46 +29,61 @@ import (
 
 const documentation = "example.com/app/internal/not_an_import"
 `)
-	writeFixture(t, "output/internal/nested/helper_test.go", `package nested
+	writeFixture(t, "internal/nested/helper_test.go", `package nested
 
 import "example.com/app/internal/testsupport"
 `)
-	writeFixture(t, "output/internal/platform_windows.go", `//go:build windows
+	writeFixture(t, "internal/platform_windows.go", `//go:build windows
 
 package service
 
 //line original.go:100
 import _ "example.com/app/internal/platform"
 `)
-	writeFixture(t, "output/internal/notes.txt", "example.com/app/internal/not_go")
+	writeFixture(t, "internal/notes.txt", "example.com/app/internal/not_go")
 
-	got, err := findSourceImports("output/internal", "example.com/app")
+	files, others, err := readTree("internal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []sourceImport{
-		{filepath.FromSlash("output/internal/nested/helper_test.go"), 3, "example.com/app/internal/testsupport"},
-		{filepath.FromSlash("output/internal/platform_windows.go"), 6, "example.com/app/internal/platform"},
-		{filepath.FromSlash("output/internal/service.go"), 4, "example.com/app/internal/database"},
-		{filepath.FromSlash("output/internal/service.go"), 5, "example.com/app/internal/database"},
-		{filepath.FromSlash("output/internal/service.go"), 6, "example.com/app/shared"},
-		{filepath.FromSlash("output/internal/service.go"), 7, "example.com/app"},
+	if want := []string{filepath.FromSlash("internal/notes.txt")}; !slices.Equal(others, want) {
+		t.Errorf("other files = %v, want %v", others, want)
+	}
+	contract, err := parseGo("internal/ledger_service.go", []byte("package ledger\n\nimport \"example.com/app/money\"\n\ntype Total money.Amount\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := decoupledProject{
+		DecoupleConfig: DecoupleConfig{ModulePath: "example.com/service"},
+		source:         "example.com/app",
+		copied:         files,
+		standIns:       []standIn{{names: names{Dir: "ledger"}, files: []*projectFile{contract}}},
+	}
+	got := p.sourceImports()
+	want := []brokenLine{
+		{filepath.FromSlash("internal/nested/helper_test.go"), 3, "example.com/app/internal/testsupport"},
+		{filepath.FromSlash("internal/platform_windows.go"), 6, "example.com/app/internal/platform"},
+		{filepath.FromSlash("internal/service.go"), 4, "example.com/app/internal/database"},
+		{filepath.FromSlash("internal/service.go"), 5, "example.com/app/internal/database"},
+		{filepath.FromSlash("internal/service.go"), 6, "example.com/app/shared"},
+		{filepath.FromSlash("internal/service.go"), 7, "example.com/app"},
+		{"internal/ledger_service.go", 3, "example.com/app/money"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("imports = %+v, want %+v", got, want)
 	}
 }
 
-func TestFindSourceImportsRejectsInvalidFiles(t *testing.T) {
+func TestReadTreeRejectsInvalidFiles(t *testing.T) {
 	t.Run("malformed import", func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		writeFixture(t, "output/broken.go", "package broken\nimport (")
-		if _, err := findSourceImports("output", "example.com/app"); err == nil {
+		if _, _, err := readTree("output"); err == nil {
 			t.Fatal("accepted malformed imports")
 		}
 	})
 	t.Run("missing directory", func(t *testing.T) {
-		if _, err := findSourceImports(filepath.Join(t.TempDir(), "missing"), "example.com/app"); !os.IsNotExist(err) {
+		if _, _, err := readTree(filepath.Join(t.TempDir(), "missing")); !os.IsNotExist(err) {
 			t.Fatalf("error = %v, want missing directory", err)
 		}
 	})
@@ -80,7 +96,7 @@ func TestFindSourceImportsRejectsInvalidFiles(t *testing.T) {
 		if err := os.Symlink("../outside.go", "output/linked.go"); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		if _, err := findSourceImports("output", "example.com/app"); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		if _, _, err := readTree("output"); err == nil || !strings.Contains(err.Error(), "non-regular") {
 			t.Fatalf("error = %v, want non-regular file", err)
 		}
 	})
@@ -185,5 +201,47 @@ func TestDecoupleDoesNotWarnForSelfContainedModule(t *testing.T) {
 	output := buffer.String()
 	if strings.Contains(output, "warn") || strings.Contains(output, "source-project imports") {
 		t.Fatalf("unexpected diagnostic for self-contained module:\n%s", output)
+	}
+}
+
+// TestDecoupleIntoTheSourcesModulePath checks a new module path inside the
+// source project's, as a service in the same repository has, and one equal to
+// it. The new project's own packages then look like the source project's.
+func TestDecoupleIntoTheSourcesModulePath(t *testing.T) {
+	for _, modulePath := range []string{"example.com/app/microservices/order", "example.com/app"} {
+		t.Run(modulePath, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			for _, name := range []string{"order", "user"} {
+				if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFixture(t, "internal/modules/order/order_dependencies.go", `package order
+
+import (
+	_ "example.com/app/internal/database"
+	_ "example.com/app/internal/modules/order/pb"
+	_ "example.com/app/internal/modules/user"
+	_ "example.com/app/internal/modules/user/pb"
+)
+`)
+			var summary bytes.Buffer
+			if err := DecoupleModule(&summary, "order", "example.com/app", DecoupleConfig{ModulePath: modulePath, Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
+				t.Fatal(err)
+			}
+			dependencies := "         " + filepath.FromSlash("output/internal/modules/order/order_dependencies.go")
+			want := "import source-project packages:\n" +
+				dependencies + ":4: example.com/app/internal/database\n" +
+				dependencies + ":%d: example.com/app/internal/modules/user/pb\n" +
+				"         These imports"
+			line := 5 // the moved imports sort after the ones left
+			if modulePath == "example.com/app" {
+				line = 7
+			}
+			if want := fmt.Sprintf(want, line); !strings.Contains(summary.String(), want) {
+				t.Errorf("summary missing %q:\n%s", want, summary.String())
+			}
+		})
 	}
 }
