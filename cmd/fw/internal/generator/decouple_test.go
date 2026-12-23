@@ -57,90 +57,98 @@ func TestMainTemplateUsesSelectedTransport(t *testing.T) {
 	}
 }
 
-func TestModuleSupportsTransportValidatesNewReturnTypeAndSignature(t *testing.T) {
+func TestCheckServable(t *testing.T) {
 	tests := []struct {
-		name   string
-		source string
-		want   bool
+		name, source string
+		want         string // part of the error, or empty for none
 	}{
 		{
-			name: "pointer constructor and pointer receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
+			name: "method on the module",
+			source: `type Module struct{}
 func New() *Module { return &Module{} }
 func (m *Module) RegisterGRPC(*grpc.Server) {}
 `,
-			want: true,
 		},
 		{
-			name: "pointer constructor and value receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-func New() *Module { return &Module{} }
-func (m Module) RegisterGRPC(*grpc.Server) {}
-`,
-			want: true,
-		},
-		{
-			name: "value constructor and value receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
+			name: "method on the module's value",
+			source: `type Module struct{}
 func New() Module { return Module{} }
 func (m Module) RegisterGRPC(*grpc.Server) {}
 `,
-			want: true,
 		},
 		{
-			name: "value constructor and pointer receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-func New() Module { return Module{} }
-func (m *Module) RegisterGRPC(*grpc.Server) {}
+			name: "method on a handler that the module embeds",
+			source: `type Module struct{ *handler }
+type handler struct{}
+func New() *Module { return &Module{&handler{}} }
+func (h *handler) RegisterGRPC(*grpc.Server) {}
 `,
 		},
 		{
-			name: "double pointer constructor has no module method set",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-func New() **Module { module := &Module{}; return &module }
-func (m *Module) RegisterGRPC(*grpc.Server) {}
-`,
-		},
-		{
-			name: "wrong receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-type helper struct{}
+			name: "function instead of a method",
+			source: `type Module struct{}
 func New() *Module { return &Module{} }
-func (h *helper) RegisterGRPC(*grpc.Server) {}
+func RegisterGRPC(*grpc.Server) {}
 `,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
 		},
 		{
-			name: "wrong signature",
-			source: `package user
+			name: "method with another parameter",
+			source: `type Module struct{}
+func New() *Module { return &Module{} }
+func (m *Module) RegisterGRPC(grpc.ServiceRegistrar) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "method with another package's server",
+			source: `import "example.com/rpc"
 type Module struct{}
 func New() *Module { return &Module{} }
-func (m *Module) RegisterGRPC(string) {}
+func (m *Module) RegisterGRPC(*rpc.Server) {}
 `,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "no New",
+			source: `type Module struct{}
+func (m *Module) RegisterGRPC(*grpc.Server) {}
+`,
+			want: `module "user" needs a New function that takes no arguments and returns only the module`,
+		},
+		{
+			name: "New with an argument",
+			source: `type Module struct{}
+func New(name string) *Module { return &Module{} }
+func (m *Module) RegisterGRPC(*grpc.Server) {}
+`,
+			want: "because the new project calls user.New()",
+		},
+		{
+			name: "New with an error",
+			source: `type Module struct{}
+func New() (*Module, error) { return &Module{}, nil }
+func (m *Module) RegisterGRPC(*grpc.Server) {}
+`,
+			want: "because the new project calls user.New()",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), tt.source)
-			got, err := moduleSupportsTransport("user", "grpc", "")
+			source := "package user\n\nimport \"google.golang.org/grpc\"\n\n" + tt.source
+			writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), source)
+			m, err := readModule("user")
 			if err != nil {
-				t.Fatalf("moduleSupportsTransport() error = %v", err)
+				t.Fatalf("readModule() error = %v", err)
 			}
-			if got != tt.want {
-				t.Fatalf("moduleSupportsTransport() = %v, want %v", got, tt.want)
+			err = checkServable(m, "user", "grpc", "")
+			if tt.want == "" && err != nil {
+				t.Fatalf("checkServable() error = %v", err)
+			}
+			if tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("checkServable() error = %v, want %q", err, tt.want)
 			}
 		})
 	}

@@ -90,10 +90,9 @@ func modulesFileNames(existing *existingModulesFile, importPath string) (map[str
 	reserved := map[string]bool{}
 	for _, file := range files {
 		for _, spec := range file.Imports {
-			if path, err := strconv.Unquote(spec.Path.Value); err == nil && path == importPath {
-				continue
+			if importedPath(spec) != importPath {
+				reserved[importName(spec)] = true
 			}
-			reserved[importName(spec)] = true
 		}
 		for name := range declaredNames(file) {
 			reserved[name] = true
@@ -116,7 +115,7 @@ func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
 
 	var fwImport *ast.ImportSpec
 	for _, spec := range file.Imports {
-		switch path, _ := strconv.Unquote(spec.Path.Value); path {
+		switch importedPath(spec) {
 		case importPath:
 			return nil, errAlreadyImported
 		case fwImportPath:

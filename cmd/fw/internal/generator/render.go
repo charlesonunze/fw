@@ -258,10 +258,7 @@ func checkGenerated(files []renderedFile) error {
 			if name == "_" || name == "." {
 				continue
 			}
-			path, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				return fmt.Errorf("parse import in %s: %w", p.path, err)
-			}
+			path := importedPath(spec)
 			if other, ok := imported[name]; ok {
 				return fmt.Errorf("%s would import %s and %s under one name, %s", filepath.Base(p.path), other, path, name)
 			}
@@ -308,11 +305,7 @@ func importName(spec *ast.ImportSpec) string {
 	if spec.Name != nil {
 		return spec.Name.Name
 	}
-	path, err := strconv.Unquote(spec.Path.Value)
-	if err != nil {
-		return ""
-	}
-	elements := strings.Split(path, "/")
+	elements := strings.Split(importedPath(spec), "/")
 	name := elements[len(elements)-1]
 	if len(elements) > 1 && isMajorVersion(name) {
 		name = elements[len(elements)-2]

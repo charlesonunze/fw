@@ -152,6 +152,14 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 				filepath.Join("internal", "modules", "user", "user_module.go") + ` and set it in Register with "m.logger = deps.Logger"`,
 		},
 		{
+			name:      "no Module struct",
+			transport: ModuleTransportHTTP,
+			setup: func(t *testing.T) {
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), "package user\n\ntype Module = int\n")
+			},
+			want: `module "user" declares no Module struct, which the new file adds methods to`,
+		},
+		{
 			name:      "no Service interface",
 			transport: ModuleTransportHTTP,
 			setup: func(t *testing.T) {

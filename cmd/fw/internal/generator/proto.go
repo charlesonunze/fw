@@ -31,10 +31,11 @@ func NewProto(w io.Writer, name, modPath string) (err error) {
 	if err := validateModulePath(modPath); err != nil {
 		return err
 	}
-	n, err := existingModule(name)
+	m, err := existingModule(name)
 	if err != nil {
 		return err
 	}
+	n := m.names
 	protoFile, pbOut := protoPaths(n)
 	if err := checkProtoFileAbsent(n, protoFile); err != nil {
 		return err

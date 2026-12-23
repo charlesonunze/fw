@@ -1,13 +1,10 @@
 package generator
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"go/types"
-	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -92,96 +89,18 @@ func moduleDir(n names) string {
 	return filepath.Join("internal", "modules", n.Dir)
 }
 
-// existingModule finds the module that input names and reads its names
-// from its code. Input is the module's directory, or a name whose package
-// form or underscore form is the directory, so order-item finds orderitem,
-// and order_item from an older fw.
-func existingModule(input string) (names, error) {
-	n, err := parseName(input)
-	if err != nil {
-		return names{}, err
-	}
-	var found []string
-	seen := map[string]bool{}
-	for _, dir := range []string{input, n.Package, strings.ReplaceAll(n.Kebab, "-", "_"), n.Kebab} {
-		if seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		path := filepath.Join("internal", "modules", dir)
-		if err := validateLocalDirectoryPath(path); err != nil {
-			return names{}, err
-		}
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return names{}, fmt.Errorf("inspect module directory %s: %w", path, err)
-		}
-		if !info.IsDir() {
-			continue
-		}
-		if dir == input {
-			return readModule(dir)
-		}
-		found = append(found, dir)
-	}
-	switch len(found) {
-	case 0:
-		return names{}, fmt.Errorf("module %q not found at %s: run 'fw gen module %s' first", input, moduleDir(n), input)
-	case 1:
-		return readModule(found[0])
-	default:
-		return names{}, fmt.Errorf("module %q could be any of %s: give its directory's name", input, strings.Join(found, ", "))
-	}
-}
-
-// readModule reads the names of the module in internal/modules/<dir> from
-// its code. The package comes from its package clause, and the type from
-// the Create method of its Service interface, which is what generated
-// files use. A module without that method gets a type named after its
-// package.
-func readModule(dir string) (names, error) {
-	path := filepath.Join("internal", "modules", dir)
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return names{}, fmt.Errorf("read module directory %s: %w", path, err)
-	}
-	var pkg, entity string
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" || strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		filePath := filepath.Join(path, entry.Name())
-		if !entry.Type().IsRegular() {
-			return names{}, fmt.Errorf("refuse to inspect non-regular Go file %s", filePath)
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), filePath, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return names{}, fmt.Errorf("parse %s: %w", filePath, err)
-		}
-		if pkg == "" {
-			pkg = file.Name.Name
-		}
-		if file.Name.Name == pkg && entity == "" {
-			entity = createdType(file)
-		}
-	}
-	if pkg == "" {
-		return names{}, fmt.Errorf("module %s has no Go files", path)
-	}
-
+// moduleNames returns the names of the module in internal/modules/<dir>,
+// whose package is pkg. The rest come from entity, the type its Service
+// creates, which is what generated files use. A module without one gets a
+// type named after its package.
+func moduleNames(dir, pkg, entity string) names {
 	var words []string
-	switch {
-	case entity != "":
+	if entity != "" {
 		words = typeWords(entity)
-	default:
-		if n, err := parseName(pkg); err == nil {
-			entity, words = n.Pascal, strings.Split(n.Kebab, "-")
-		} else {
-			entity, words = strings.ToUpper(pkg[:1])+pkg[1:], []string{strings.ToLower(pkg)}
-		}
+	} else if n, err := parseName(pkg); err == nil {
+		entity, words = n.Pascal, strings.Split(n.Kebab, "-")
+	} else {
+		entity, words = strings.ToUpper(pkg[:1])+pkg[1:], []string{strings.ToLower(pkg)}
 	}
 	return names{
 		Package: pkg,
@@ -189,34 +108,24 @@ func readModule(dir string) (names, error) {
 		Pascal:  entity,
 		Kebab:   strings.Join(words, "-"),
 		Camel:   words[0] + pascalWords(words[1:]),
-	}, nil
+	}
 }
 
-// createdType returns the type that a file's Service interface creates: the
-// type of the parameter its Create method takes after the context.
-func createdType(file *ast.File) string {
-	for _, decl := range file.Decls {
-		general, ok := decl.(*ast.GenDecl)
-		if !ok || general.Tok != token.TYPE {
+// createdType returns the type that the module's Service creates, which its
+// Create method takes after the context, or "" when there's none.
+func (m *moduleSource) createdType() string {
+	service, ok := m.interfaceNamed("Service")
+	if !ok {
+		return ""
+	}
+	for _, method := range service.Methods.List {
+		create, ok := method.Type.(*ast.FuncType)
+		if !ok || len(method.Names) != 1 || method.Names[0].Name != "Create" {
 			continue
 		}
-		for _, spec := range general.Specs {
-			typeSpec := spec.(*ast.TypeSpec)
-			service, ok := typeSpec.Type.(*ast.InterfaceType)
-			if !ok || typeSpec.Name.Name != "Service" {
-				continue
-			}
-			for _, method := range service.Methods.List {
-				function, ok := method.Type.(*ast.FuncType)
-				if !ok || len(method.Names) != 1 || method.Names[0].Name != "Create" {
-					continue
-				}
-				for _, parameter := range function.Params.List {
-					reference, ok := referenceType(parameter.Type)
-					if ok && reference.pointerDepth <= 1 && types.Universe.Lookup(reference.name) == nil {
-						return reference.name
-					}
-				}
+		for _, parameter := range create.Params.List {
+			if name := typeName(parameter.Type); name != "" && types.Universe.Lookup(name) == nil {
+				return name
 			}
 		}
 	}

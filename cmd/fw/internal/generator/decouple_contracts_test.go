@@ -86,7 +86,7 @@ func (*Module) RegisterGRPC(*grpc.Server) {}
 	}
 }
 
-func TestModuleSupportsTransportIgnoresNestedPackages(t *testing.T) {
+func TestCheckServableIgnoresNestedPackages(t *testing.T) {
 	transports := []struct {
 		name, transport, router, declaration string
 	}{
@@ -114,12 +114,12 @@ type Module struct{}
 func New() *Module { return &Module{} }
 `)
 				}
-				got, err := moduleSupportsTransport("user", transport.transport, transport.router)
+				m, err := readModule("user")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got != rootSupports {
-					t.Fatalf("moduleSupportsTransport() = %t, want %t", got, rootSupports)
+				if err := checkServable(m, "user", transport.transport, transport.router); (err == nil) != rootSupports {
+					t.Fatalf("checkServable() error = %v, want one: %t", err, !rootSupports)
 				}
 			})
 		}

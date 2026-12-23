@@ -8,8 +8,6 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
-	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -58,24 +56,20 @@ type stubMethod struct {
 // grpc. The files' paths are relative to the new project. It fails when the
 // module has no Service interface, or one whose methods it can't read.
 func newStandIn(dir, transport string) (standIn, error) {
-	n, err := readModule(dir)
+	m, err := readModule(dir)
 	if err != nil {
 		return standIn{}, err
 	}
-	d, err := parseDependency(dir, n.Package)
+	contract, err := m.contract()
 	if err != nil {
 		return standIn{}, err
 	}
-	contract, err := d.contract(n.Package)
-	if err != nil {
-		return standIn{}, err
-	}
-	methods, err := d.serviceMethods()
+	methods, err := m.serviceMethods()
 	if err != nil {
 		return standIn{}, err
 	}
 
-	data := standInData{Package: n.Package, Name: d.moduleName(), Display: n.Package, Transport: transport}
+	data := standInData{Package: m.Package, Name: m.constName(), Display: m.Package, Transport: transport}
 	if parsed, err := parseName(data.Name); err == nil {
 		data.Display = parsed.Kebab
 	}
@@ -101,11 +95,11 @@ func newStandIn(dir, transport string) (standIn, error) {
 		if err := imports.addQualifiers(method.file, method.typ); err != nil {
 			return standIn{}, err
 		}
-		data.Methods = append(data.Methods, d.stub(method, n.Package, transportName))
+		data.Methods = append(data.Methods, m.stub(method, transportName))
 	}
 	data.Imports = imports.declaration()
 
-	prefix := filepath.Join(moduleDir(n), n.Package)
+	prefix := filepath.Join(moduleDir(m.names), m.Package)
 	files := []renderedFile{{path: prefix + "_service.go", content: contract}}
 	for _, file := range []struct{ suffix, tmpl string }{
 		{"_client.go", standInClientTmpl},
@@ -120,7 +114,7 @@ func newStandIn(dir, transport string) (standIn, error) {
 	if err := checkGenerated(files); err != nil {
 		return standIn{}, err
 	}
-	return standIn{names: n, display: data.Display, envVar: data.EnvVar, files: files}, nil
+	return standIn{names: m.names, display: data.Display, envVar: data.EnvVar, files: files}, nil
 }
 
 // standInsFor reads a stand-in for each of the modules in deps, which the
@@ -176,24 +170,15 @@ func findMissingUses(dir, moduleName string, standIns []standIn) ([]missingUse, 
 		packages[moduleName+"/internal/modules/"+s.Dir] = standInPackage{name: s.Package, declared: declared}
 	}
 
+	files, err := readGoTree(dir)
+	if err != nil {
+		return nil, err
+	}
 	var missing []missingUse
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
-			return err
-		}
-		// Resolving objects tells a variable named like a package from it.
-		fileSet := token.NewFileSet()
-		file, err := parser.ParseFile(fileSet, path, nil, 0)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
-		}
+	for _, file := range files {
 		imported := map[string]map[string]bool{}
-		for _, spec := range file.Imports {
-			importPath, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				return fmt.Errorf("parse import in %s: %w", path, err)
-			}
-			standIn, ok := packages[importPath]
+		for _, spec := range file.syntax.Imports {
+			standIn, ok := packages[importedPath(spec)]
 			if !ok {
 				continue
 			}
@@ -203,27 +188,27 @@ func findMissingUses(dir, moduleName string, standIns []standIn) ([]missingUse, 
 			}
 			imported[name] = standIn.declared
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(file.syntax, func(node ast.Node) bool {
 			selector, ok := node.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
+			// A variable named like a package has an object.
 			qualifier, ok := selector.X.(*ast.Ident)
 			if !ok || qualifier.Obj != nil {
 				return true
 			}
 			if declared, ok := imported[qualifier.Name]; ok && !declared[selector.Sel.Name] {
 				missing = append(missing, missingUse{
-					file: path,
-					line: fileSet.PositionFor(selector.Pos(), false).Line,
+					file: file.path,
+					line: file.line(selector.Pos()),
 					name: qualifier.Name + "." + selector.Sel.Name,
 				})
 			}
 			return true
 		})
-		return nil
-	})
-	return missing, err
+	}
+	return missing, nil
 }
 
 // envVar returns the variable that holds the address of the service of the
@@ -243,89 +228,17 @@ func envVar(name, suffix string) string {
 	return b.String() + "_" + suffix
 }
 
-// dependency is the code of a module that a decoupled module imports.
-type dependency struct {
-	fset  *token.FileSet
-	files []*sourceFile
-	types map[string]typeDecl // its type declarations, by name
-}
-
-// sourceFile is one of a dependency's Go files.
-type sourceFile struct {
-	path    string
-	content []byte
-	syntax  *ast.File
-}
-
-// typeDecl is a type declaration of a dependency.
-type typeDecl struct {
-	file *sourceFile
-	decl *ast.GenDecl
-	spec *ast.TypeSpec
-}
-
-// serviceMethod is a method of a dependency's Service.
+// serviceMethod is a method of a module's Service.
 type serviceMethod struct {
 	name string
 	typ  *ast.FuncType
 	file *sourceFile
 }
 
-// parseDependency parses the Go files of package pkg in
-// internal/modules/<dir>, apart from its tests.
-func parseDependency(dir, pkg string) (*dependency, error) {
-	path := filepath.Join("internal", "modules", dir)
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, fmt.Errorf("read module directory %s: %w", path, err)
-	}
-	d := &dependency{fset: token.NewFileSet(), types: map[string]typeDecl{}}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" || strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		filePath := filepath.Join(path, entry.Name())
-		if !entry.Type().IsRegular() {
-			return nil, fmt.Errorf("refuse to inspect non-regular Go file %s", filePath)
-		}
-		content, err := os.ReadFile(filePath)
-		if err != nil {
-			return nil, err
-		}
-		syntax, err := parser.ParseFile(d.fset, filePath, content, parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", filePath, err)
-		}
-		if syntax.Name.Name != pkg {
-			continue
-		}
-		file := &sourceFile{path: filePath, content: content, syntax: syntax}
-		d.files = append(d.files, file)
-		for _, decl := range syntax.Decls {
-			general, ok := decl.(*ast.GenDecl)
-			if !ok || general.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range general.Specs {
-				typeSpec := spec.(*ast.TypeSpec)
-				if _, ok := d.types[typeSpec.Name.Name]; !ok {
-					d.types[typeSpec.Name.Name] = typeDecl{file: file, decl: general, spec: typeSpec}
-				}
-			}
-		}
-	}
-	return d, nil
-}
-
-// text returns the source of file between two positions.
-func (d *dependency) text(file *sourceFile, from, to token.Pos) string {
-	return string(file.content[d.fset.PositionFor(from, false).Offset:d.fset.PositionFor(to, false).Offset])
-}
-
-// moduleName returns the value of the dependency's const Name, or "" when it
-// isn't a string literal.
-func (d *dependency) moduleName() string {
-	for _, file := range d.files {
+// constName returns the value of the module's const Name, or "" when it isn't
+// a string literal.
+func (m *moduleSource) constName() string {
+	for _, file := range m.files {
 		for _, decl := range file.syntax.Decls {
 			general, ok := decl.(*ast.GenDecl)
 			if !ok || general.Tok != token.CONST {
@@ -353,16 +266,15 @@ func (d *dependency) moduleName() string {
 	return ""
 }
 
-// contract renders the stand-in's copy of the dependency's contract: its
-// Service interface, the types that Service mentions and the types those
+// contract renders the copy of the module's contract that its stand-in keeps:
+// its Service interface, the types that Service mentions and the types those
 // mention, and its exported errors made with errors.New or fmt.Errorf. Each
-// keeps its comments, and they keep their order in the dependency.
-func (d *dependency) contract(pkg string) ([]byte, error) {
-	service, ok := d.types["Service"]
-	if !ok {
+// keeps its comments, and they keep their order in the module.
+func (m *moduleSource) contract() ([]byte, error) {
+	if _, ok := m.types["Service"]; !ok {
 		return nil, errors.New("it has no Service interface")
 	}
-	if _, ok := service.spec.Type.(*ast.InterfaceType); !ok {
+	if _, ok := m.interfaceNamed("Service"); !ok {
 		return nil, errors.New("its Service is not an interface")
 	}
 
@@ -371,7 +283,7 @@ func (d *dependency) contract(pkg string) ([]byte, error) {
 	var walkErr error
 	var visit func(name string)
 	visit = func(name string) {
-		decl, ok := d.types[name]
+		decl, ok := m.types[name]
 		if !ok || needed[decl.spec] {
 			return
 		}
@@ -404,7 +316,7 @@ func (d *dependency) contract(pkg string) ([]byte, error) {
 	}
 
 	var decls []string
-	for _, file := range d.files {
+	for _, file := range m.files {
 		for _, decl := range file.syntax.Decls {
 			general, ok := decl.(*ast.GenDecl)
 			if !ok {
@@ -414,7 +326,7 @@ func (d *dependency) contract(pkg string) ([]byte, error) {
 				switch spec := spec.(type) {
 				case *ast.TypeSpec:
 					if needed[spec] {
-						decls = append(decls, d.specText(file, general, spec))
+						decls = append(decls, m.specText(file, general, spec))
 					}
 				case *ast.ValueSpec:
 					if general.Tok != token.VAR || !isSentinelError(file, spec) {
@@ -431,13 +343,13 @@ func (d *dependency) contract(pkg string) ([]byte, error) {
 							return true
 						})
 					}
-					decls = append(decls, d.specText(file, general, spec))
+					decls = append(decls, m.specText(file, general, spec))
 				}
 			}
 		}
 	}
 
-	source := "package " + pkg + "\n\n" + imports.declaration() + "\n" + strings.Join(decls, "\n\n") + "\n"
+	source := "package " + m.Package + "\n\n" + imports.declaration() + "\n" + strings.Join(decls, "\n\n") + "\n"
 	formatted, err := format.Source([]byte(source))
 	if err != nil {
 		return nil, fmt.Errorf("format the copy of its contract: %w", err)
@@ -447,7 +359,7 @@ func (d *dependency) contract(pkg string) ([]byte, error) {
 
 // specText returns the source of spec, which decl declares, as a declaration
 // of its own, with its comments.
-func (d *dependency) specText(file *sourceFile, decl *ast.GenDecl, spec ast.Spec) string {
+func (m *moduleSource) specText(file *sourceFile, decl *ast.GenDecl, spec ast.Spec) string {
 	var doc, comment *ast.CommentGroup
 	switch spec := spec.(type) {
 	case *ast.TypeSpec:
@@ -464,11 +376,11 @@ func (d *dependency) specText(file *sourceFile, decl *ast.GenDecl, spec ast.Spec
 		if decl.Doc != nil {
 			start = decl.Doc.Pos()
 		}
-		return d.text(file, start, end)
+		return file.text(start, end)
 	}
-	text := decl.Tok.String() + " " + d.text(file, spec.Pos(), end)
+	text := decl.Tok.String() + " " + file.text(spec.Pos(), end)
 	if doc != nil {
-		text = d.text(file, doc.Pos(), doc.End()) + "\n" + text
+		text = file.text(doc.Pos(), doc.End()) + "\n" + text
 	}
 	return text
 }
@@ -508,10 +420,10 @@ func isSentinelError(file *sourceFile, spec *ast.ValueSpec) bool {
 	return true
 }
 
-// serviceMethods returns the methods of the dependency's Service and of the
+// serviceMethods returns the methods of the module's Service and of the
 // interfaces it embeds, apart from fw.Service's, which the client always
 // implements.
-func (d *dependency) serviceMethods() ([]serviceMethod, error) {
+func (m *moduleSource) serviceMethods() ([]serviceMethod, error) {
 	var methods []serviceMethod
 	seen := map[string]bool{"Name": true, "Health": true, "Close": true}
 	visited := map[string]bool{}
@@ -521,7 +433,7 @@ func (d *dependency) serviceMethods() ([]serviceMethod, error) {
 			return nil
 		}
 		visited[name] = true
-		decl := d.types[name]
+		decl := m.types[name]
 		iface, ok := decl.spec.Type.(*ast.InterfaceType)
 		if !ok || decl.spec.TypeParams != nil {
 			return fmt.Errorf("its Service embeds %s, which isn't an interface fw can read", name)
@@ -538,7 +450,7 @@ func (d *dependency) serviceMethods() ([]serviceMethod, error) {
 			}
 			switch embedded := field.Type.(type) {
 			case *ast.Ident:
-				if _, ok := d.types[embedded.Name]; ok {
+				if _, ok := m.types[embedded.Name]; ok {
 					if err := collect(embedded.Name); err != nil {
 						return err
 					}
@@ -551,7 +463,7 @@ func (d *dependency) serviceMethods() ([]serviceMethod, error) {
 					}
 				}
 			}
-			return fmt.Errorf("its Service embeds %s, whose methods fw can't read", d.text(decl.file, field.Type.Pos(), field.Type.End()))
+			return fmt.Errorf("its Service embeds %s, whose methods fw can't read", decl.file.text(field.Type.Pos(), field.Type.End()))
 		}
 		return nil
 	}
@@ -564,7 +476,7 @@ func (d *dependency) serviceMethods() ([]serviceMethod, error) {
 // stub renders a client method with the signature of method. It returns zero
 // values and an error that wraps errors.ErrUnsupported, or panics with that
 // error when the method has no error result.
-func (d *dependency) stub(method serviceMethod, pkg, transportName string) stubMethod {
+func (m *moduleSource) stub(method serviceMethod, transportName string) stubMethod {
 	var results []ast.Expr
 	if method.typ.Results != nil {
 		for _, field := range method.typ.Results.List {
@@ -573,12 +485,12 @@ func (d *dependency) stub(method serviceMethod, pkg, transportName string) stubM
 			}
 		}
 	}
-	failure := fmt.Sprintf("fmt.Errorf(%q, errors.ErrUnsupported)", pkg+"."+method.name+" over "+transportName+": %w")
+	failure := fmt.Sprintf("fmt.Errorf(%q, errors.ErrUnsupported)", m.Package+"."+method.name+" over "+transportName+": %w")
 	stub := stubMethod{Name: method.name, Receiver: "c"}
-	if len(results) > 0 && d.isError(results[len(results)-1]) {
+	if len(results) > 0 && m.isError(results[len(results)-1]) {
 		values := make([]string, 0, len(results))
 		for _, result := range results[:len(results)-1] {
-			value, _ := d.zero(method.file, result, 0)
+			value, _ := m.zero(method.file, result, 0)
 			values = append(values, value)
 		}
 		stub.Body = "return " + strings.Join(append(values, failure), ", ")
@@ -600,8 +512,8 @@ func (d *dependency) stub(method serviceMethod, pkg, transportName string) stubM
 		}
 		return name
 	}
-	stub.Signature = "(" + d.fieldsText(method.file, method.typ.Params, rename) + ")"
-	if results := d.fieldsText(method.file, method.typ.Results, rename); results != "" {
+	stub.Signature = "(" + m.fieldsText(method.file, method.typ.Params, rename) + ")"
+	if results := m.fieldsText(method.file, method.typ.Results, rename); results != "" {
 		if len(method.typ.Results.List) == 1 && len(method.typ.Results.List[0].Names) == 0 {
 			stub.Signature += " " + results
 		} else {
@@ -612,21 +524,21 @@ func (d *dependency) stub(method serviceMethod, pkg, transportName string) stubM
 }
 
 // isError reports whether the type expr is the predeclared error.
-func (d *dependency) isError(expr ast.Expr) bool {
+func (m *moduleSource) isError(expr ast.Expr) bool {
 	ident, ok := expr.(*ast.Ident)
-	_, declared := d.types["error"]
+	_, declared := m.types["error"]
 	return ok && ident.Name == "error" && !declared
 }
 
 // fieldsText renders a parameter or result list without its parentheses,
 // with names passed through rename.
-func (d *dependency) fieldsText(file *sourceFile, fields *ast.FieldList, rename func(string) string) string {
+func (m *moduleSource) fieldsText(file *sourceFile, fields *ast.FieldList, rename func(string) string) string {
 	if fields == nil {
 		return ""
 	}
 	var rendered []string
 	for _, field := range fields.List {
-		typeText := d.text(file, field.Type.Pos(), field.Type.End())
+		typeText := file.text(field.Type.Pos(), field.Type.End())
 		if len(field.Names) == 0 {
 			rendered = append(rendered, typeText)
 			continue
@@ -650,15 +562,15 @@ const (
 )
 
 // zero returns the zero value of the type expr, which file uses.
-func (d *dependency) zero(file *sourceFile, expr ast.Expr, depth int) (string, zeroKind) {
-	text := d.text(file, expr.Pos(), expr.End())
+func (m *moduleSource) zero(file *sourceFile, expr ast.Expr, depth int) (string, zeroKind) {
+	text := file.text(expr.Pos(), expr.End())
 	unknown := "*new(" + text + ")"
 	if depth > 8 {
 		return unknown, zeroUnknown
 	}
 	switch expr := expr.(type) {
 	case *ast.ParenExpr:
-		return d.zero(file, expr.X, depth+1)
+		return m.zero(file, expr.X, depth+1)
 	case *ast.StarExpr, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.InterfaceType:
 		return "nil", zeroConstant
 	case *ast.ArrayType:
@@ -669,11 +581,11 @@ func (d *dependency) zero(file *sourceFile, expr ast.Expr, depth int) (string, z
 	case *ast.StructType:
 		return text + "{}", zeroComposite
 	case *ast.Ident:
-		if decl, ok := d.types[expr.Name]; ok {
+		if decl, ok := m.types[expr.Name]; ok {
 			if decl.spec.TypeParams != nil {
 				return unknown, zeroUnknown
 			}
-			return d.namedZero(decl, text, depth)
+			return m.namedZero(decl, text, depth)
 		}
 		switch expr.Name {
 		case "error", "any":
@@ -689,26 +601,17 @@ func (d *dependency) zero(file *sourceFile, expr ast.Expr, depth int) (string, z
 		}
 	case *ast.IndexExpr, *ast.IndexListExpr:
 		// An instance of a generic type, such as Page[User].
-		var base ast.Expr
-		switch generic := expr.(type) {
-		case *ast.IndexExpr:
-			base = generic.X
-		case *ast.IndexListExpr:
-			base = generic.X
-		}
-		if ident, ok := base.(*ast.Ident); ok {
-			if decl, ok := d.types[ident.Name]; ok {
-				return d.namedZero(decl, text, depth)
-			}
+		if decl, ok := m.types[typeName(expr)]; ok {
+			return m.namedZero(decl, text, depth)
 		}
 	}
 	return unknown, zeroUnknown
 }
 
-// namedZero returns the zero value of a type the dependency declares, which
+// namedZero returns the zero value of a type the module declares, which
 // expression text names.
-func (d *dependency) namedZero(decl typeDecl, text string, depth int) (string, zeroKind) {
-	value, kind := d.zero(decl.file, decl.spec.Type, depth+1)
+func (m *moduleSource) namedZero(decl typeDecl, text string, depth int) (string, zeroKind) {
+	value, kind := m.zero(decl.file, decl.spec.Type, depth+1)
 	switch kind {
 	case zeroConstant:
 		return value, kind
@@ -873,10 +776,7 @@ func (s importSet) declaration() string {
 func (f *sourceFile) importFor(name string) (importSpec, error) {
 	var guesses []importSpec
 	for _, spec := range f.syntax.Imports {
-		importPath, err := strconv.Unquote(spec.Path.Value)
-		if err != nil {
-			return importSpec{}, fmt.Errorf("parse import in %s: %w", f.path, err)
-		}
+		importPath := importedPath(spec)
 		switch {
 		case spec.Name != nil:
 			if spec.Name.Name == name {

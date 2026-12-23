@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"go/ast"
 	"go/format"
-	"go/parser"
-	"go/token"
 	"go/version"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -80,29 +77,14 @@ func DecoupleModule(w io.Writer, name, modPath string, cfg DecoupleConfig) (err 
 	}
 
 	// 1. Verify source module exists and supports the selected transport.
-	n, err := existingModule(name)
+	m, err := existingModule(name)
 	if err != nil {
 		return err
 	}
-	supported, err := moduleSupportsTransport(n.Dir, transport, router)
-	if err != nil {
-		return fmt.Errorf("inspect module transport: %w", err)
+	if err := checkServable(m, name, transport, router); err != nil {
+		return err
 	}
-	if !supported {
-		interfaceName := "fw" + router + ".Module"
-		methodName := "RegisterRoutes"
-		if transport == "grpc" {
-			interfaceName = "fwgrpc.Module"
-			methodName = "RegisterGRPC"
-		}
-		return fmt.Errorf(
-			"module %q does not implement %s: add %s before decoupling with --transport %s",
-			name,
-			interfaceName,
-			methodName,
-			transport,
-		)
-	}
+	n := m.names
 
 	// 2. Guard output path
 	if output == "" {
@@ -285,197 +267,82 @@ type sourceImport struct {
 	path string
 }
 
-// findSourceImports inspects every copied Go file, including tests and build tags.
+// findSourceImports finds the copied Go files' imports of the project at
+// modPath, in tests and files for other platforms too.
 func findSourceImports(dir, modPath string) ([]sourceImport, error) {
-	var imports []sourceImport
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return fmt.Errorf("refuse to inspect non-regular Go file %s", path)
-		}
-		fileSet := token.NewFileSet()
-		file, err := parser.ParseFile(fileSet, path, nil, parser.ImportsOnly)
-		if err != nil {
-			return fmt.Errorf("parse imports from %s: %w", path, err)
-		}
-		for _, spec := range file.Imports {
-			importPath, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				return fmt.Errorf("parse import in %s: %w", path, err)
-			}
-			if importPath == modPath || strings.HasPrefix(importPath, modPath+"/") {
-				imports = append(imports, sourceImport{
-					file: path,
-					line: fileSet.PositionFor(spec.Pos(), false).Line,
-					path: importPath,
-				})
-			}
-		}
-		return nil
-	})
-	return imports, err
-}
-
-func moduleSupportsTransport(name, transport, router string) (bool, error) {
-	methodName := "RegisterRoutes"
-	if transport == "grpc" {
-		methodName = "RegisterGRPC"
-	}
-
-	dir := filepath.Join("internal", "modules", name)
-	entries, err := os.ReadDir(dir)
+	files, err := readGoTree(dir)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	var moduleType typeReference
-	supportedReceivers := make(map[string]methodSet)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		if !entry.Type().IsRegular() {
-			return false, fmt.Errorf("refuse to inspect non-regular Go file %s", path)
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-		if err != nil {
-			return false, fmt.Errorf("parse %s: %w", path, err)
-		}
-		imports := importAliases(file)
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			if function.Recv == nil && function.Name.Name == "New" && fieldCount(function.Type.Params) == 0 && fieldCount(function.Type.Results) == 1 {
-				moduleType, _ = referenceType(function.Type.Results.List[0].Type)
-				continue
-			}
-			if function.Recv != nil && function.Name.Name == methodName && validTransportMethod(function.Type, imports, transport, router) {
-				receiver, ok := referenceType(function.Recv.List[0].Type)
-				if !ok {
-					continue
-				}
-				methods := supportedReceivers[receiver.name]
-				if receiver.pointerDepth == 1 {
-					methods.pointer = true
-				} else if receiver.pointerDepth == 0 {
-					methods.value = true
-				}
-				supportedReceivers[receiver.name] = methods
+	var imports []sourceImport
+	for _, file := range files {
+		for _, spec := range file.syntax.Imports {
+			if path := importedPath(spec); path == modPath || strings.HasPrefix(path, modPath+"/") {
+				imports = append(imports, sourceImport{file: file.path, line: file.line(spec.Pos()), path: path})
 			}
 		}
 	}
-	if moduleType.name == "" {
-		return false, nil
-	}
-	methods := supportedReceivers[moduleType.name]
-	if moduleType.pointerDepth == 1 {
-		return methods.pointer || methods.value, nil
-	}
-	if moduleType.pointerDepth == 0 {
-		return methods.value, nil
-	}
-	return false, nil
+	return imports, nil
 }
 
-type typeReference struct {
-	name         string
-	pointerDepth int
-}
-
-type methodSet struct {
-	value   bool
-	pointer bool
-}
-
-func referenceType(expression ast.Expr) (typeReference, bool) {
-	switch value := expression.(type) {
-	case *ast.Ident:
-		return typeReference{name: value.Name}, true
-	case *ast.ParenExpr:
-		return referenceType(value.X)
-	case *ast.StarExpr:
-		reference, ok := referenceType(value.X)
-		if !ok {
-			return typeReference{}, false
+// checkServable refuses a module that a project of its own couldn't serve
+// over transport. Its package needs the method that takes the router or the
+// server, on any type, since Module can get it from a handler that it
+// embeds. And its New has to be one that the project's modules file can call.
+func checkServable(m *moduleSource, input, transport, router string) error {
+	method := registerMethod(transport)
+	served, created := false, false
+	for file, function := range m.functions() {
+		signature := function.Type
+		switch {
+		case function.Recv != nil && function.Name.Name == method:
+			served = served || takesTransport(file, signature, transport, router)
+		case function.Recv == nil && function.Name.Name == "New":
+			created = signature.Params.NumFields() == 0 && signature.Results.NumFields() == 1
 		}
-		reference.pointerDepth++
-		return reference, true
-	case *ast.IndexExpr:
-		return referenceType(value.X)
-	case *ast.IndexListExpr:
-		return referenceType(value.X)
-	default:
-		return typeReference{}, false
 	}
+	if !served {
+		contract := "fw" + router + ".Module"
+		if transport == ModuleTransportGRPC {
+			contract = "fwgrpc.Module"
+		}
+		return fmt.Errorf("module %q does not implement %s: add %s before decoupling with --transport %s", input, contract, method, transport)
+	}
+	if !created {
+		return fmt.Errorf("module %q needs a New function that takes no arguments and returns only the module, because the new project calls %s.New()", input, m.Package)
+	}
+	return nil
 }
 
-func validTransportMethod(function *ast.FuncType, imports map[string]string, transport, router string) bool {
-	if fieldCount(function.Params) != 1 || fieldCount(function.Results) != 0 {
+// takesTransport reports whether a method in file takes what transport
+// passes to a module: a chi.Router, a gin.IRouter or a *grpc.Server.
+func takesTransport(file *sourceFile, method *ast.FuncType, transport, router string) bool {
+	if method.Params.NumFields() != 1 || method.Results.NumFields() != 0 {
 		return false
 	}
-	parameter := function.Params.List[0].Type
-	wantImport := "github.com/go-chi/chi/v5"
-	wantType := "Router"
-	if router == routerGin {
-		wantImport = "github.com/gin-gonic/gin"
-		wantType = "IRouter"
-	}
-	if transport == "grpc" {
+	parameter := method.Params.List[0].Type
+	path, name := "github.com/go-chi/chi/v5", "Router"
+	switch {
+	case transport == ModuleTransportGRPC:
 		pointer, ok := parameter.(*ast.StarExpr)
 		if !ok {
 			return false
 		}
 		parameter = pointer.X
-		wantImport = "google.golang.org/grpc"
-		wantType = "Server"
+		path, name = "google.golang.org/grpc", "Server"
+	case router == routerGin:
+		path, name = "github.com/gin-gonic/gin", "IRouter"
 	}
 	selector, ok := parameter.(*ast.SelectorExpr)
-	if !ok || selector.Sel.Name != wantType {
+	if !ok || selector.Sel.Name != name {
 		return false
 	}
-	alias, ok := selector.X.(*ast.Ident)
-	return ok && imports[alias.Name] == wantImport
-}
-
-func fieldCount(fields *ast.FieldList) int {
-	if fields == nil {
-		return 0
+	qualifier, ok := selector.X.(*ast.Ident)
+	if !ok {
+		return false
 	}
-	count := 0
-	for _, field := range fields.List {
-		if len(field.Names) == 0 {
-			count++
-		} else {
-			count += len(field.Names)
-		}
-	}
-	return count
-}
-
-func importAliases(file *ast.File) map[string]string {
-	aliases := make(map[string]string)
-	for _, spec := range file.Imports {
-		importPath, err := strconv.Unquote(spec.Path.Value)
-		if err != nil {
-			continue
-		}
-		alias := filepath.Base(importPath)
-		if importPath == "github.com/go-chi/chi/v5" {
-			alias = "chi"
-		}
-		if spec.Name != nil {
-			alias = spec.Name.Name
-		}
-		aliases[alias] = importPath
-	}
-	return aliases
+	imported, err := file.importFor(qualifier.Name)
+	return err == nil && imported.path == path
 }
 
 // detectDeps returns the modules whose package a Go file of the module in
@@ -484,46 +351,28 @@ func importAliases(file *ast.File) map[string]string {
 // subpackages, such as user/pb, doesn't make it one: that import stays an
 // import of the source project.
 func detectDeps(name, modPath string) ([]string, error) {
-	seen := map[string]bool{}
+	files, err := readGoTree(filepath.Join("internal", "modules", name))
+	if err != nil {
+		return nil, err
+	}
 	var deps []string
-	importPrefix := modPath + "/internal/modules/"
-
-	dir := filepath.Join("internal", "modules", name)
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("refuse to inspect non-regular Go file %s", path)
-		}
-
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
-		if err != nil {
-			return fmt.Errorf("parse imports from %s: %w", path, err)
-		}
-
-		for _, spec := range file.Imports {
-			importPath, err := strconv.Unquote(spec.Path.Value)
-			if err != nil || !strings.HasPrefix(importPath, importPrefix) {
+	for _, file := range files {
+		for _, spec := range file.syntax.Imports {
+			path := importedPath(spec)
+			dep, ok := strings.CutPrefix(path, modPath+"/internal/modules/")
+			if !ok {
 				continue
 			}
-			if err := module.CheckImportPath(importPath); err != nil {
-				return fmt.Errorf("invalid import %q in %s: %w", importPath, path, err)
+			if err := module.CheckImportPath(path); err != nil {
+				return nil, fmt.Errorf("invalid import %q in %s: %w", path, file.path, err)
 			}
-			dep := strings.TrimPrefix(importPath, importPrefix)
-			if !strings.Contains(dep, "/") && dep != name && !seen[dep] {
-				seen[dep] = true
+			if dep != name && !strings.Contains(dep, "/") {
 				deps = append(deps, dep)
 			}
 		}
-		return nil
-	})
-
-	sort.Strings(deps)
-	return deps, err
+	}
+	slices.Sort(deps)
+	return slices.Compact(deps), nil
 }
 
 // detectGoVersion reads the go version from the current project's go.mod.
@@ -577,68 +426,49 @@ func restructureModule(name, modPath, moduleName, output string, standIns []stri
 		return "", false
 	}
 
-	return filepath.Walk(srcBase, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
+	return filepath.WalkDir(srcBase, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
 			return err
 		}
-		if info.IsDir() {
-			return nil
-		}
-		if !info.Mode().IsRegular() {
+		if !entry.Type().IsRegular() {
 			return fmt.Errorf("refuse to copy non-regular file %s", path)
 		}
-
-		rel, err := filepath.Rel(srcBase, path)
+		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-
-		dst := filepath.Join(output, "internal", "modules", name, rel)
-
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-
-		if strings.HasSuffix(path, ".go") {
-			content, err = rewriteModuleImports(path, content, rewrite)
+		var content []byte
+		if filepath.Ext(path) == ".go" {
+			file, err := readGoFile(path, entry)
 			if err != nil {
 				return err
 			}
+			if content, err = rewriteImports(file, rewrite); err != nil {
+				return err
+			}
+		} else if content, err = os.ReadFile(path); err != nil {
+			return err
 		}
-		return writeFileExclusive(dst, content, info.Mode().Perm())
+		return writeFileExclusive(filepath.Join(output, path), content, info.Mode().Perm())
 	})
 }
 
-// rewriteModuleImports moves each import of a Go file for which rewrite
-// returns a new path.
-func rewriteModuleImports(path string, content []byte, rewrite func(importPath string) (string, bool)) ([]byte, error) {
-	fileSet := token.NewFileSet()
-	file, err := parser.ParseFile(fileSet, path, content, parser.ParseComments)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-
+// rewriteImports returns a Go file's source with each import moved for which
+// rewrite returns a new path.
+func rewriteImports(file *sourceFile, rewrite func(importPath string) (string, bool)) ([]byte, error) {
 	changed := false
-	for _, spec := range file.Imports {
-		importPath, err := strconv.Unquote(spec.Path.Value)
-		if err != nil {
-			return nil, fmt.Errorf("parse import in %s: %w", path, err)
+	for _, spec := range file.syntax.Imports {
+		if path, ok := rewrite(importedPath(spec)); ok {
+			spec.Path.Value = strconv.Quote(path)
+			changed = true
 		}
-		newPath, ok := rewrite(importPath)
-		if !ok {
-			continue
-		}
-		spec.Path.Value = strconv.Quote(newPath)
-		changed = true
 	}
 	if !changed {
-		return content, nil
+		return file.content, nil
 	}
-
 	var rewritten bytes.Buffer
-	if err := format.Node(&rewritten, fileSet, file); err != nil {
-		return nil, fmt.Errorf("format rewritten file %s: %w", path, err)
+	if err := format.Node(&rewritten, file.fset, file.syntax); err != nil {
+		return nil, fmt.Errorf("format rewritten file %s: %w", file.path, err)
 	}
 	return rewritten.Bytes(), nil
 }
