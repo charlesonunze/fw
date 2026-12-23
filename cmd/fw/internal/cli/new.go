@@ -15,9 +15,10 @@ import (
 func newProjectCommand() *cobra.Command {
 	var modulePath, router, localFW string
 	cmd := &cobra.Command{
-		Use:   "new <project-name>",
-		Short: "Scaffold a new project",
-		Args:  cobra.ExactArgs(1),
+		Use:     "new <project-name>",
+		Aliases: []string{"n"},
+		Short:   "Scaffold a new project",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			projectName := args[0]
 			if modulePath == "" {

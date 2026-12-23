@@ -12,8 +12,8 @@ import (
 // TestGeneratedProjectsCompile generates modules and services with tricky
 // valid names, adds transports to two modules, wires the services into
 // cmd/main.go exactly as the CLI's output says, then builds, vets and tests
-// the project. fw generate module registers modules itself, through the
-// modules file. It guards every template.
+// the project. fw gen module registers modules itself, through the modules
+// file. It guards every template.
 func TestGeneratedProjectsCompile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping generated project compilation in short mode")
@@ -59,7 +59,7 @@ func TestGeneratedProjectsCompile(t *testing.T) {
 				}
 			}
 			// Add a transport to a module without one, and another to a
-			// module that has one, as fw generate transport does.
+			// module that has one, as fw gen transport does.
 			if err := AddTransport(io.Discard, "oauth2", modulePath, ModuleConfig{Transport: ModuleTransportHTTP}); err != nil {
 				t.Fatalf("AddTransport(oauth2, http) error = %v", err)
 			}

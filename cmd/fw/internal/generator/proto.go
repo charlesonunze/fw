@@ -164,7 +164,7 @@ func GenerateProto(w io.Writer, modPath string) error {
 		return nil
 	})
 	if errors.Is(err, fs.ErrNotExist) {
-		return errors.New("no proto directory: run 'fw generate proto <module>' to create a proto file")
+		return errors.New("no proto directory: run 'fw gen proto <module>' to create a proto file")
 	}
 	if err != nil {
 		return fmt.Errorf("find proto files: %w", err)

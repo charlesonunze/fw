@@ -55,8 +55,8 @@ import (
 	"example.com/app/internal/modules/orderitem"
 )
 
-// All returns the modules that cmd/main.go registers. fw generate module adds
-// each new module to the list.
+// All returns the modules that cmd/main.go registers. fw gen module adds each
+// new module to the list.
 func All() []fw.Module {
 	return []fw.Module{
 		orderitem.New(),

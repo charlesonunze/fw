@@ -109,7 +109,7 @@ jobs:
           cd ..
           "$RUNNER_TEMP/fw" new shop --module example.com/shop --local "$GITHUB_WORKSPACE"
           cd shop
-          "$RUNNER_TEMP/fw" generate module user
+          "$RUNNER_TEMP/fw" gen module user
 
       # The project's go.mod points at this checkout, which is ../fw from the
       # project and /fw in the build.

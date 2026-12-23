@@ -99,7 +99,7 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 	}
 
 	fmt.Fprintf(w, "\nProject %q created successfully!\n", name)
-	fmt.Fprintf(w, "\n  cd %s\n  fw generate module <name>\n  fw generate service <name>\n  fw dev\n\n", name)
+	fmt.Fprintf(w, "\n  cd %s\n  fw gen module <name>\n  fw gen service <name>\n  fw dev\n\n", name)
 
 	return nil
 }
@@ -220,7 +220,7 @@ func runGo(dir string, args ...string) error {
 	return cmd.Run()
 }
 
-// projectMainTmpl is the cmd/main.go that fw new writes, and fw decouple too,
+// projectMainTmpl is the cmd/main.go that fw new writes, and fw dec too,
 // for an HTTP or a gRPC service. It registers the modules that
 // internal/modules lists.
 var projectMainTmpl = `package main
@@ -278,7 +278,7 @@ func main() {
 	})
 {{- end }}
 
-	// fw generate module adds each new module to modules.All.
+	// fw gen module adds each new module to modules.All.
 	if err := app.RegisterModules(modules.All()...); err != nil {
 		log.Fatal(err)
 	}
