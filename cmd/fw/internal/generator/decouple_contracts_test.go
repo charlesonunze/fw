@@ -13,13 +13,7 @@ import (
 func TestDecoupleGeneratesStandInsForDependencies(t *testing.T) {
 	for _, transport := range []string{"http", "grpc"} {
 		t.Run(transport, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			for _, name := range []string{"user", "order"} {
-				if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			startProject(t, "user", "order")
 			writeFixture(t, "internal/modules/order/order_dependencies.go", `package order
 
 import "example.com/app/internal/modules/user"
@@ -86,7 +80,7 @@ func (*Module) RegisterGRPC(*grpc.Server) {}
 	}
 }
 
-func TestModuleSupportsTransportIgnoresNestedPackages(t *testing.T) {
+func TestCheckServableIgnoresNestedPackages(t *testing.T) {
 	transports := []struct {
 		name, transport, router, declaration string
 	}{
@@ -114,25 +108,26 @@ type Module struct{}
 func New() *Module { return &Module{} }
 `)
 				}
-				got, err := moduleSupportsTransport("user", transport.transport, transport.router)
+				m, err := readModule("user")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got != rootSupports {
-					t.Fatalf("moduleSupportsTransport() = %t, want %t", got, rootSupports)
+				if err := checkServable(m, "user", transport.transport, transport.router); (err == nil) != rootSupports {
+					t.Fatalf("checkServable() error = %v, want one: %t", err, !rootSupports)
 				}
 			})
 		}
 	}
 }
 
-func TestRestructureModulePreservesAssets(t *testing.T) {
-	t.Chdir(t.TempDir())
+func TestDecoupleModulePreservesFiles(t *testing.T) {
+	startProject(t, "user")
 	files := map[string]string{
-		"user.go":                 "package user\n",
 		"templates/welcome.html":  "<h1>Welcome</h1>\n",
 		"migrations/001_init.sql": "CREATE TABLE users (id text);\n",
 		"testdata/payload.bin":    "\x00\x01\xff",
+		"user_kept.go":            "package user\n\nvar  unformatted = 1\n",
+		"user_moved.go":           "package user\n\nimport _ \"example.com/app/internal/modules/user/pb\"\n",
 	}
 	for path, content := range files {
 		path := filepath.Join("internal/modules/user", path)
@@ -141,9 +136,10 @@ func TestRestructureModulePreservesAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := restructureModule("user", "example.com/app", "user-service", "output", nil); err != nil {
+	if err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi}); err != nil {
 		t.Fatal(err)
 	}
+	files["user_moved.go"] = "package user\n\nimport _ \"example.com/user-service/internal/modules/user/pb\"\n"
 	for path, want := range files {
 		path := filepath.Join("output/internal/modules/user", path)
 		got, err := os.ReadFile(path)
@@ -175,11 +171,7 @@ func TestDecoupleModuleRejectsSymlinkedAssets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatal(err)
-			}
+			startProject(t, "user")
 			writeFixture(t, "outside.txt", "do not copy")
 			writeFixture(t, "outside/data.txt", "do not copy")
 			link := filepath.Join("internal/modules/user", tt.link)
@@ -211,6 +203,8 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 		{"missing file", "", "read go.mod"},
 		{"missing version", "module example.com/app\n", "go directive"},
 		{"invalid version", "module example.com/app\ngo invalid\n", "parse go.mod"},
+		// go.mod allows it, but patch releases have no candidates.
+		{"impossible version", "module example.com/app\ngo 1.26.3rc1\n", "invalid Go version"},
 		{"malformed require", "module example.com/app\ngo 1.26.9\nrequire (\n", "parse go.mod"},
 		{"unknown directive", "module example.com/app\ngo 1.26.9\nunknown value\n", "parse go.mod"},
 	}
@@ -220,9 +214,7 @@ func TestDecoupleModuleRejectsInvalidGoMetadata(t *testing.T) {
 			if tt.content != "" {
 				writeFixture(t, "go.mod", tt.content)
 			}
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatal(err)
-			}
+			addModule(t, "user", ModuleConfig{Router: routerChi})
 			err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("error = %v, want %q", err, tt.want)

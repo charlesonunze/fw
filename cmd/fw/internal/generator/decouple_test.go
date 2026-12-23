@@ -1,8 +1,7 @@
 package generator
 
 import (
-	"bytes"
-	"go/format"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,124 +22,129 @@ func TestMainTemplateUsesSelectedTransport(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "main.go")
 			data := projectData{ModulePath: "example.com/user-service", Router: tt.router, Transport: tt.transport, Port: ":8081"}
-			if err := writeTemplate(path, projectMainTmpl, data); err != nil {
-				t.Fatalf("writeTemplate() error = %v", err)
-			}
-			content, err := os.ReadFile(path)
+			main, err := render("main.go", projectMainTmpl, data)
 			if err != nil {
-				t.Fatalf("ReadFile(%q) error = %v", path, err)
+				t.Fatalf("render() error = %v", err)
 			}
 			for _, want := range slices.Concat(tt.want, []string{
 				`Addr: ":8081"`,
 				`"example.com/user-service/internal/modules"`,
 				"app.RegisterModules(modules.All()...)",
 			}) {
-				if !strings.Contains(string(content), want) {
-					t.Errorf("generated main missing %q:\n%s", want, content)
+				if !strings.Contains(string(main.content), want) {
+					t.Errorf("generated main missing %q:\n%s", want, main.content)
 				}
 			}
 			for _, unwanted := range tt.doNotWant {
-				if strings.Contains(string(content), unwanted) {
-					t.Errorf("generated main unexpectedly contains %q:\n%s", unwanted, content)
+				if strings.Contains(string(main.content), unwanted) {
+					t.Errorf("generated main unexpectedly contains %q:\n%s", unwanted, main.content)
 				}
-			}
-			formatted, err := format.Source(content)
-			if err != nil {
-				t.Fatalf("generated main is invalid Go: %v\n%s", err, content)
-			}
-			if !bytes.Equal(formatted, content) {
-				t.Errorf("generated main isn't gofmt-formatted:\n%s", content)
 			}
 		})
 	}
 }
 
-func TestModuleSupportsTransportValidatesNewReturnTypeAndSignature(t *testing.T) {
+func TestCheckServable(t *testing.T) {
 	tests := []struct {
-		name   string
-		source string
-		want   bool
+		name, source string
+		want         string // part of the error, or empty for none
 	}{
 		{
-			name: "pointer constructor and pointer receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
+			name: "method on the module",
+			source: `type Module struct{}
 func New() *Module { return &Module{} }
 func (m *Module) RegisterGRPC(*grpc.Server) {}
 `,
-			want: true,
 		},
 		{
-			name: "pointer constructor and value receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-func New() *Module { return &Module{} }
-func (m Module) RegisterGRPC(*grpc.Server) {}
-`,
-			want: true,
-		},
-		{
-			name: "value constructor and value receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
+			name: "method on the module's value",
+			source: `type Module struct{}
 func New() Module { return Module{} }
 func (m Module) RegisterGRPC(*grpc.Server) {}
 `,
-			want: true,
 		},
 		{
-			name: "value constructor and pointer receiver",
-			source: `package user
-import "google.golang.org/grpc"
+			name: "method on a handler that the module embeds",
+			source: `type Module struct{ *handler }
+type handler struct{}
+func New() *Module { return &Module{&handler{}} }
+func (h *handler) RegisterGRPC(*grpc.Server) {}
+`,
+		},
+		{
+			name: "function instead of a method",
+			source: `type Module struct{}
+func New() *Module { return &Module{} }
+func RegisterGRPC(*grpc.Server) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "method with another parameter",
+			source: `type Module struct{}
+func New() *Module { return &Module{} }
+func (m *Module) RegisterGRPC(grpc.ServiceRegistrar) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "method with a server instead of a pointer to one",
+			source: `type Module struct{}
+func New() *Module { return &Module{} }
+func (m *Module) RegisterGRPC(grpc.Server) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "method with another package's server",
+			source: `import "example.com/rpc"
 type Module struct{}
-func New() Module { return Module{} }
+func New() *Module { return &Module{} }
+func (m *Module) RegisterGRPC(*rpc.Server) {}
+`,
+			want: `module "user" does not implement fwgrpc.Module: add RegisterGRPC`,
+		},
+		{
+			name: "no New",
+			source: `type Module struct{}
 func (m *Module) RegisterGRPC(*grpc.Server) {}
 `,
+			want: `module "user" needs a New function that takes no arguments and returns only the module`,
 		},
 		{
-			name: "double pointer constructor has no module method set",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-func New() **Module { module := &Module{}; return &module }
+			name: "New with an argument",
+			source: `type Module struct{}
+func New(name string) *Module { return &Module{} }
 func (m *Module) RegisterGRPC(*grpc.Server) {}
 `,
+			want: "because the new project calls user.New()",
 		},
 		{
-			name: "wrong receiver",
-			source: `package user
-import "google.golang.org/grpc"
-type Module struct{}
-type helper struct{}
-func New() *Module { return &Module{} }
-func (h *helper) RegisterGRPC(*grpc.Server) {}
+			name: "New with an error",
+			source: `type Module struct{}
+func New() (*Module, error) { return &Module{}, nil }
+func (m *Module) RegisterGRPC(*grpc.Server) {}
 `,
-		},
-		{
-			name: "wrong signature",
-			source: `package user
-type Module struct{}
-func New() *Module { return &Module{} }
-func (m *Module) RegisterGRPC(string) {}
-`,
+			want: "because the new project calls user.New()",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), tt.source)
-			got, err := moduleSupportsTransport("user", "grpc", "")
+			source := "package user\n\nimport \"google.golang.org/grpc\"\n\n" + tt.source
+			writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), source)
+			m, err := readModule("user")
 			if err != nil {
-				t.Fatalf("moduleSupportsTransport() error = %v", err)
+				t.Fatalf("readModule() error = %v", err)
 			}
-			if got != tt.want {
-				t.Fatalf("moduleSupportsTransport() = %v, want %v", got, tt.want)
+			err = checkServable(m, "user", "grpc", "")
+			if tt.want == "" && err != nil {
+				t.Fatalf("checkServable() error = %v", err)
+			}
+			if tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("checkServable() error = %v, want %q", err, tt.want)
 			}
 		})
 	}
@@ -153,11 +157,7 @@ func TestDecoupleModuleRequiresAValidModulePath(t *testing.T) {
 		{"example.com/order-service\nreplace evil.invalid => /tmp", "invalid Go module path"},
 	} {
 		t.Run(tt.modulePath, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-			if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-				t.Fatalf("NewModule() error = %v", err)
-			}
+			startProject(t, "order")
 			err := DecoupleModule(io.Discard, "order", "example.com/app", DecoupleConfig{ModulePath: tt.modulePath, Port: ":8081", Transport: "http", Router: routerChi})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("DecoupleModule() error = %v, want %q", err, tt.want)
@@ -180,8 +180,8 @@ func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080\nEXPOSE 22", Transport: "http", Router: routerChi})
-	if err == nil || !strings.Contains(err.Error(), "invalid listen address") {
-		t.Fatalf("DecoupleModule() error = %v, want invalid address error", err)
+	if err == nil || !strings.Contains(err.Error(), "invalid --port") {
+		t.Fatalf("DecoupleModule() error = %v, want an invalid port error", err)
 	}
 	if _, statErr := os.Lstat("output"); !os.IsNotExist(statErr) {
 		t.Fatalf("output created for invalid port; stat error = %v", statErr)
@@ -189,11 +189,7 @@ func TestDecoupleModuleRejectsInvalidPortBeforeCreatingOutput(t *testing.T) {
 }
 
 func TestDecoupleModuleRejectsTransportNotImplementedByModule(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":9090", Transport: "grpc", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "does not implement fwgrpc.Module") {
@@ -207,12 +203,17 @@ func TestDetectDepsSupportsFlatModules(t *testing.T) {
 	writeFixture(t, filepath.Join("internal", "modules", "order", "order_service.go"), `package order
 
 import (
-	"example.com/app/internal/modules/inventory"
 	"example.com/app/internal/modules/user"
+	"example.com/app/internal/modules/inventory"
+	"example.com/app/internal/modules/order/pb"
 )
 `)
+	writeFixture(t, filepath.Join("internal", "modules", "order", "nested", "nested.go"), `package nested
 
-	got, err := detectDeps("order", "example.com/app")
+import "example.com/app/internal/modules/user"
+`)
+
+	got, err := readDeps("order")
 	if err != nil {
 		t.Fatalf("detectDeps() error = %v", err)
 	}
@@ -236,7 +237,7 @@ import (
 )
 `)
 
-	got, err := detectDeps("order", "example.com/app")
+	got, err := readDeps("order")
 	if err != nil {
 		t.Fatalf("detectDeps() error = %v", err)
 	}
@@ -253,69 +254,66 @@ func TestDetectDepsRejectsUnsafeModuleName(t *testing.T) {
 import _ "example.com/app/internal/modules/../outside"
 `)
 
-	_, err := detectDeps("order", "example.com/app")
+	_, err := readDeps("order")
 	if err == nil || !strings.Contains(err.Error(), `invalid import "example.com/app/internal/modules/../outside"`) {
 		t.Fatalf("detectDeps() error = %v, want invalid import error", err)
 	}
 }
 
-func TestRestructureModuleKeepsTheModuleDirectory(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	source := filepath.Join("internal", "modules", "order", "order_grpc.go")
-	writeFixture(t, source, `package order
-
-import "example.com/app/internal/modules/order/pb"
-`)
-
-	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
-		t.Fatalf("restructureModule() error = %v", err)
-	}
-
-	generated := filepath.Join(output, "internal", "modules", "order", "order_grpc.go")
-	content, err := os.ReadFile(generated)
+// readDeps returns the modules of example.com/app that module imports.
+func readDeps(module string) ([]string, error) {
+	files, _, err := readTree(moduleDir(module))
 	if err != nil {
-		t.Fatalf("ReadFile(%q) error = %v", generated, err)
+		return nil, err
 	}
-	if !strings.Contains(string(content), `"order-service/internal/modules/order/pb"`) {
-		t.Errorf("generated import was not rewritten:\\n%s", content)
-	}
+	return detectDeps(files, "example.com/app", module)
 }
 
-func TestRestructureModuleOnlyRewritesImports(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	source := filepath.Join("internal", "modules", "order", "order_service.go")
-	writeFixture(t, source, `package order
-
-import _ "example.com/app/internal/modules/order/pb"
-
-const documentation = "example.com/app/internal/modules/order/pb"
-`)
-
-	output := filepath.Join("microservices", "order")
-	if err := restructureModule("order", "example.com/app", "order-service", output, nil); err != nil {
-		t.Fatalf("restructureModule() error = %v", err)
+func TestMoveImports(t *testing.T) {
+	p := decoupledProject{
+		DecoupleConfig: DecoupleConfig{ModulePath: "order-service"},
+		source:         "example.com/app",
+		module:         names{Dir: "order"},
+		standIns:       []standIn{{names: names{Dir: "user"}}},
 	}
-	content, err := os.ReadFile(filepath.Join(output, "internal", "modules", "order", "order_service.go"))
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	if !strings.Contains(string(content), `import _ "order-service/internal/modules/order/pb"`) {
-		t.Errorf("generated import was not rewritten:\n%s", content)
-	}
-	if !strings.Contains(string(content), `const documentation = "example.com/app/internal/modules/order/pb"`) {
-		t.Errorf("non-import string was unexpectedly rewritten:\n%s", content)
+	path := filepath.Join("internal", "modules", "order", "order_grpc.go")
+	for _, tt := range []struct{ name, imported, want string }{
+		{"own package", "example.com/app/internal/modules/order", "order-service/internal/modules/order"},
+		{"own subpackage", "example.com/app/internal/modules/order/pb", "order-service/internal/modules/order/pb"},
+		{"stand-in", "example.com/app/internal/modules/user", "order-service/internal/modules/user"},
+		{"stand-in's subpackage", "example.com/app/internal/modules/user/pb", "example.com/app/internal/modules/user/pb"},
+		{"module without a stand-in", "example.com/app/internal/modules/ledger", "example.com/app/internal/modules/ledger"},
+		{"longer name", "example.com/app/internal/modules/orders", "example.com/app/internal/modules/orders"},
+		{"shared package", "example.com/app/internal/database", "example.com/app/internal/database"},
+		{"other project", "example.com/other/internal/modules/order", "example.com/other/internal/modules/order"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := fmt.Sprintf("package order\n\nimport _ %q\n\nconst documentation = %q\n", tt.imported, tt.imported)
+			file, err := parseGo(path, []byte(source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.mode = 0o600
+			moved, err := p.moveImports(file)
+			if err != nil {
+				t.Fatalf("moveImports() error = %v", err)
+			}
+			want := fmt.Sprintf("package order\n\nimport _ %q\n\nconst documentation = %q\n", tt.want, tt.imported)
+			if string(moved.content) != want {
+				t.Errorf("content = %s, want %s", moved.content, want)
+			}
+			if moved.path != path || moved.mode != 0o600 {
+				t.Errorf("moved to %s with permissions %o, want %s and 600", moved.path, moved.mode, path)
+			}
+			if got := importedPath(moved.syntax.Imports[0]); got != tt.want {
+				t.Errorf("parsed import = %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 
 func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	output := filepath.Join("internal", "modules", "user", "standalone")
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: output, Port: ":8080", Transport: "http", Router: routerChi})
@@ -328,12 +326,8 @@ func TestDecoupleModuleRejectsOutputInsideSource(t *testing.T) {
 }
 
 func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
-	t.Chdir(t.TempDir())
+	startProject(t, "user")
 	t.Setenv("PATH", t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
 
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8080", Transport: "http", Router: routerChi, LocalFW: frameworkRoot(t)})
 	if err == nil || !strings.Contains(err.Error(), "add local module replacements") {
@@ -344,26 +338,8 @@ func TestDecoupleModuleRollsBackFailedGeneration(t *testing.T) {
 	}
 }
 
-func TestWriteGoModDoesNotPinUnreleasedFrameworkVersion(t *testing.T) {
-	output := t.TempDir()
-	if err := writeGoMod(output, "user-service", "1.25.2"); err != nil {
-		t.Fatalf("writeGoMod() error = %v", err)
-	}
-	content, err := os.ReadFile(filepath.Join(output, "go.mod"))
-	if err != nil {
-		t.Fatalf("ReadFile(go.mod) error = %v", err)
-	}
-	if strings.Contains(string(content), "v0.0.0") {
-		t.Errorf("generated go.mod pins v0.0.0 without a replacement:\n%s", content)
-	}
-}
-
 func TestDecoupleCopiesTheModulesProtoFiles(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "order")
 	proto := func(goPackage string) string {
 		return "syntax = \"proto3\";\n\npackage example.v1;\n\noption go_package = \"" + goPackage + "\";\n\nmessage Item {}\n"
 	}
@@ -408,12 +384,7 @@ func TestDecoupledModuleCompiles(t *testing.T) {
 		t.Skip("skipping decoupled project compilation in short mode")
 	}
 	t.Setenv("GOWORK", "off")
-	t.Chdir(t.TempDir())
-
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "order-item")
 
 	// The module's package has lost its word boundaries; decouple reads them
 	// back from the type its Service creates, and an empty output means
@@ -453,12 +424,8 @@ func TestDecoupledGRPCModuleNeedsNoRouterAdapter(t *testing.T) {
 		t.Skip("skipping decoupled project compilation in short mode")
 	}
 	t.Setenv("GOWORK", "off")
-	t.Chdir(t.TempDir())
-
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.25.2\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t)
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportNone})
 	writeFixture(t, filepath.Join("internal", "modules", "user", "user_grpc.go"), `package user
 
 import "google.golang.org/grpc"
@@ -484,15 +451,5 @@ func (m *Module) RegisterGRPC(*grpc.Server) {}
 	}
 	if strings.Contains(string(goMod), "fw/adapters/") {
 		t.Errorf("decoupled gRPC module retained router adapter:\n%s", goMod)
-	}
-}
-
-func writeFixture(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll(%q) error = %v", filepath.Dir(path), err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("WriteFile(%q) error = %v", path, err)
 	}
 }

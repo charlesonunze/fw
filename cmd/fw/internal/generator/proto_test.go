@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -34,6 +36,50 @@ func TestNewProtoRequiresModule(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join("proto", "user", "v1", "user.proto")); !os.IsNotExist(statErr) {
 		t.Fatalf("proto file created without module; stat error = %v", statErr)
+	}
+}
+
+// The project has no go.mod to read the plugins' versions from, so each
+// command fails once it has written the proto file.
+func TestFailedGRPCGenerationLeavesNothingBehind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake protoc is a shell script")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "protoc"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Chdir(t.TempDir())
+	addModule(t, "user", ModuleConfig{Router: routerChi})
+	before := snapshotFiles(t)
+	for name, run := range map[string]func() error{
+		"NewModule": func() error {
+			return NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
+		},
+		"NewProto": func() error { return NewProto(io.Discard, "user", "example.com/app") },
+		"AddTransport": func() error {
+			return AddTransport(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC})
+		},
+	} {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "read go.mod") {
+			t.Errorf("%s() error = %v, want a missing go.mod", name, err)
+		}
+		if after := snapshotFiles(t); !maps.Equal(before, after) {
+			t.Errorf("%s() left files behind: %v, want %v", name, slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+		}
+	}
+}
+
+func TestNewProtoRefusesASymlinkedProtoDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportNone})
+	if err := os.Symlink(t.TempDir(), "proto"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := NewProto(io.Discard, "user", "example.com/app"); err == nil || !strings.Contains(err.Error(), "contains a symlink") {
+		t.Fatalf("NewProto() error = %v, want a symlink error", err)
 	}
 }
 
@@ -72,6 +118,14 @@ func TestGenerateProtoSkipsFilesItCantGenerate(t *testing.T) {
 	}
 }
 
+func TestGenerateProtoWithoutAProtoDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	err := GenerateProto(io.Discard, "example.com/app")
+	if err == nil || !strings.Contains(err.Error(), "run 'fw gen proto <module>' to create a proto file") {
+		t.Fatalf("GenerateProto() error = %v, want how to create a proto file", err)
+	}
+}
+
 func TestGenerateProtoRefusesANonRegularProtoFile(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "user.proto")
 	writeFixture(t, target, userProto)
@@ -85,7 +139,7 @@ func TestGenerateProtoRefusesANonRegularProtoFile(t *testing.T) {
 	}
 
 	err := GenerateProto(io.Discard, "example.com/app")
-	if err == nil || !strings.Contains(err.Error(), "refuse to generate from non-regular proto file") {
+	if err == nil || !strings.Contains(err.Error(), "refuse to read non-regular file") {
 		t.Fatalf("GenerateProto() error = %v, want a non-regular file error before the tool check", err)
 	}
 }
@@ -94,8 +148,7 @@ func TestGenerateProtoRegeneratesEveryProtoFile(t *testing.T) {
 	if err := checkProtoTools(); err != nil {
 		t.Skip(err)
 	}
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
+	startProject(t)
 	// A file where fw v0.5 put it, two files for one module with any names,
 	// and a vendored file whose Go code is in another module.
 	writeFixture(t, filepath.Join("proto", "user.proto"), userProto)
@@ -157,9 +210,7 @@ func TestNewProtoRefusesAModuleThatHasAProtoFile(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			t.Setenv("PATH", t.TempDir())
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-				t.Fatal(err)
-			}
+			addModule(t, "user", ModuleConfig{Transport: ModuleTransportNone})
 			writeFixture(t, path, userProto)
 
 			err := NewProto(io.Discard, "user", "example.com/app")
@@ -183,19 +234,14 @@ message User {
 `
 
 func TestProtoTemplateUsesModulePath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "user.proto")
-	data := protoData{names: names{Package: "user", Dir: "user", Pascal: "User", Kebab: "user"}, ModulePath: "example.com/app"}
-	if err := writeTemplate(path, protoFileTmpl, data); err != nil {
-		t.Fatalf("writeTemplate() error = %v", err)
-	}
-
-	content, err := os.ReadFile(path)
+	data := templateData{names: names{Package: "user", Dir: "user", Pascal: "User", Kebab: "user"}, ModulePath: "example.com/app"}
+	proto, err := render("user.proto", protoFileTmpl, data)
 	if err != nil {
-		t.Fatalf("ReadFile(%q) error = %v", path, err)
+		t.Fatalf("render() error = %v", err)
 	}
 	want := `option go_package = "example.com/app/internal/modules/user/pb;userpb";`
-	if !strings.Contains(string(content), want) {
-		t.Errorf("generated proto missing %q:\n%s", want, content)
+	if !strings.Contains(string(proto.content), want) {
+		t.Errorf("generated proto missing %q:\n%s", want, proto.content)
 	}
 }
 
@@ -203,12 +249,8 @@ func TestNewProtoGeneratesPrefixedFiles(t *testing.T) {
 	if err := checkProtoTools(); err != nil {
 		t.Skip(err)
 	}
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t)
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportNone})
 	if err := NewProto(io.Discard, "user", "example.com/app"); err != nil {
 		t.Fatalf("NewProto() error = %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,9 @@ func TestModulesFileContentIsFormatted(t *testing.T) {
 func TestNewModuleAddsItselfToTheModulesFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, modulesFile, modulesFileContent)
+	if err := os.Chmod(modulesFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, name := range []string{"order-item", "category"} {
 		var output bytes.Buffer
@@ -66,6 +70,39 @@ func All() []fw.Module {
 `
 	if string(content) != want {
 		t.Fatalf("modules.go =\n%s\nwant\n%s", content, want)
+	}
+	info, err := os.Stat(modulesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("modules.go permissions = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestNewModuleLeavesAModulesFileThatListsIt(t *testing.T) {
+	const content = `package modules
+
+import (
+	"github.com/charlesonunze/fw"
+
+	"example.com/app/internal/modules/user"
+)
+
+func All() []fw.Module { return []fw.Module{user.New()} }
+`
+	t.Chdir(t.TempDir())
+	writeFixture(t, modulesFile, content)
+
+	var output bytes.Buffer
+	if err := NewModule(&output, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
+		t.Fatalf("NewModule() error = %v", err)
+	}
+	if strings.Contains(output.String(), "modules.go") {
+		t.Errorf("output mentions the modules file, which needs no change:\n%s", output.String())
+	}
+	if got, err := os.ReadFile(modulesFile); err != nil || string(got) != content {
+		t.Fatalf("modules.go changed to %q (error %v)", got, err)
 	}
 }
 
@@ -118,6 +155,7 @@ func All() []fw.Module { return []fw.Module{payment.New()} }
 `,
 			wantImports: []string{fwImportPath, importPath, "example.com/app/internal/modules/payment"},
 			wantList:    []string{"payment.New()", "orderitem.New()"},
+			wantKept:    []string{"[]fw.Module{\n\t\tpayment.New(),\n\t\torderitem.New(),\n\t}"},
 		},
 		{
 			name: "one line with a trailing comma",
@@ -168,7 +206,7 @@ func All() []framework.Module {
 				t.Fatalf("addToModulesFile() error = %v", err)
 			}
 			imports, list := readModulesList(t, updated)
-			if !equalUnordered(imports, tt.wantImports) {
+			if !slices.Equal(slices.Sorted(slices.Values(imports)), slices.Sorted(slices.Values(tt.wantImports))) {
 				t.Errorf("imports = %q, want %q", imports, tt.wantImports)
 			}
 			if strings.Join(list, "|") != strings.Join(tt.wantList, "|") {
@@ -311,9 +349,7 @@ func TestModuleNamesAreCheckedAgainstTheModulesFile(t *testing.T) {
 func TestModuleAndServiceCanShareANameWithAModulesFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFixture(t, modulesFile, modulesFileContent)
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	addModule(t, "order-item", ModuleConfig{Router: routerChi})
 	if err := NewService(io.Discard, "order-item", "example.com/app"); err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -350,23 +386,4 @@ func readModulesList(t *testing.T, content []byte) (imports, list []string) {
 		list = append(list, string(content[offset(element.Pos()):offset(element.End())]))
 	}
 	return imports, list
-}
-
-func equalUnordered(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := map[string]int{}
-	for _, s := range a {
-		seen[s]++
-	}
-	for _, s := range b {
-		seen[s]--
-	}
-	for _, count := range seen {
-		if count != 0 {
-			return false
-		}
-	}
-	return true
 }

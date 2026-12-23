@@ -114,6 +114,22 @@ type Service interface {
 			want:   names{Package: "httpclient", Dir: "httpclient", Pascal: "HTTPClient", Kebab: "http-client", Camel: "httpClient"},
 		},
 		{
+			name:   "no entity to create",
+			files:  map[string]string{"tag/tag.go": "package tag\n\ntype Service interface{ Create(label string) error }\n"},
+			inputs: []string{"tag"},
+			want:   names{Package: "tag", Dir: "tag", Pascal: "Tag", Kebab: "tag", Camel: "tag"},
+		},
+		{
+			name: "a script in the module's directory",
+			files: map[string]string{
+				"tag/tag.go":  "package tag\n",
+				"tag/seed.go": "//go:build ignore\n\npackage main\n\ntype Service interface{ Create(*Seed) error }\n",
+				"tag/a.go":    "package tag\n",
+			},
+			inputs: []string{"tag"},
+			want:   names{Package: "tag", Dir: "tag", Pascal: "Tag", Kebab: "tag", Camel: "tag"},
+		},
+		{
 			name:   "no Service interface",
 			files:  map[string]string{"audit/audit.go": "package audit\n"},
 			inputs: []string{"audit"},
@@ -131,8 +147,8 @@ type Service interface {
 				if err != nil {
 					t.Fatalf("existingModule(%q) error = %v", input, err)
 				}
-				if got != tt.want {
-					t.Fatalf("existingModule(%q) = %+v, want %+v", input, got, tt.want)
+				if got.names != tt.want {
+					t.Fatalf("existingModule(%q) = %+v, want %+v", input, got.names, tt.want)
 				}
 			}
 		})

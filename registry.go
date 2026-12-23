@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -20,10 +21,9 @@ func (option registrationOption) apply(registration *serviceRegistration) error 
 }
 
 type serviceRegistration struct {
-	aliases             []reflect.Type
-	dependencies        []reflect.Type
-	optionalReadiness   bool
-	readinessConfigured bool
+	aliases           []reflect.Type
+	dependencies      []reflect.Type
+	optionalReadiness bool
 }
 
 type serviceProvider struct {
@@ -39,12 +39,10 @@ func As[T any]() RegistrationOption {
 	target := reflect.TypeFor[T]()
 	return registrationOption(func(registration *serviceRegistration) error {
 		if target.Kind() != reflect.Interface {
-			return fmt.Errorf("fw: As[%v] requires an interface type", target)
+			return fmt.Errorf("fw.As[%v] requires an interface type", target)
 		}
-		for _, alias := range registration.aliases {
-			if alias == target {
-				return fmt.Errorf("fw: provider type %v exposed more than once", target)
-			}
+		if slices.Contains(registration.aliases, target) {
+			return fmt.Errorf("provider type %v exposed more than once", target)
 		}
 		registration.aliases = append(registration.aliases, target)
 		return nil
@@ -68,12 +66,10 @@ func DependsOn[T any]() RegistrationOption {
 	target := reflect.TypeFor[T]()
 	return registrationOption(func(registration *serviceRegistration) error {
 		if target.Kind() != reflect.Interface {
-			return fmt.Errorf("fw: DependsOn[%v] requires an interface type", target)
+			return fmt.Errorf("fw.DependsOn[%v] requires an interface type", target)
 		}
-		for _, dependency := range registration.dependencies {
-			if dependency == target {
-				return fmt.Errorf("fw: dependency type %v declared more than once", target)
-			}
+		if slices.Contains(registration.dependencies, target) {
+			return fmt.Errorf("dependency type %v declared more than once", target)
 		}
 		registration.dependencies = append(registration.dependencies, target)
 		return nil
@@ -95,11 +91,10 @@ func DependsOn[T any]() RegistrationOption {
 // OptionalReadiness is only valid with App.RegisterService.
 func OptionalReadiness() RegistrationOption {
 	return registrationOption(func(registration *serviceRegistration) error {
-		if registration.readinessConfigured {
-			return errors.New("fw: readiness behavior configured more than once")
+		if registration.optionalReadiness {
+			return errors.New("readiness behavior configured more than once")
 		}
 		registration.optionalReadiness = true
-		registration.readinessConfigured = true
 		return nil
 	})
 }
@@ -115,7 +110,7 @@ type ServiceRegistry struct {
 
 type serviceRegistryState struct {
 	mu        sync.RWMutex
-	services  map[string]Service
+	names     map[string]struct{}
 	providers map[reflect.Type][]serviceProvider
 }
 
@@ -133,7 +128,7 @@ func NewServiceRegistry() *ServiceRegistry {
 
 func newServiceRegistryState() *serviceRegistryState {
 	return &serviceRegistryState{
-		services:  make(map[string]Service),
+		names:     make(map[string]struct{}),
 		providers: make(map[reflect.Type][]serviceProvider),
 	}
 }
@@ -166,10 +161,10 @@ func (r *ServiceRegistry) Register(svc Service, options ...RegistrationOption) e
 		return err
 	}
 	if len(registration.dependencies) > 0 {
-		return errors.New("fw: DependsOn is only valid with App.RegisterService; use Module.Imports for module dependencies")
+		return errors.New("fw.DependsOn is only valid with App.RegisterService; use Module.Imports for module dependencies")
 	}
 	if registration.optionalReadiness {
-		return errors.New("fw: OptionalReadiness is only valid with App.RegisterService")
+		return errors.New("fw.OptionalReadiness is only valid with App.RegisterService")
 	}
 	return r.register(svc, registration)
 }
@@ -192,7 +187,7 @@ func buildServiceRegistration(options []RegistrationOption) (serviceRegistration
 	registration := serviceRegistration{}
 	for _, option := range options {
 		if option == nil {
-			return serviceRegistration{}, errors.New("fw: registration option cannot be nil")
+			return serviceRegistration{}, errors.New("registration option cannot be nil")
 		}
 		if err := option.apply(&registration); err != nil {
 			return serviceRegistration{}, err
@@ -202,7 +197,7 @@ func buildServiceRegistration(options []RegistrationOption) (serviceRegistration
 }
 
 func (r *ServiceRegistry) register(svc Service, registration serviceRegistration) error {
-	if isNilService(svc) {
+	if isNil(svc) {
 		return errors.New("cannot register a nil service")
 	}
 	name := svc.Name()
@@ -213,7 +208,7 @@ func (r *ServiceRegistry) register(svc Service, registration serviceRegistration
 	concrete := reflect.TypeOf(svc)
 	for _, alias := range registration.aliases {
 		if !concrete.Implements(alias) {
-			return fmt.Errorf("fw: service %q (%v) does not implement %v", name, concrete, alias)
+			return fmt.Errorf("service %q (%v) does not implement %v", name, concrete, alias)
 		}
 	}
 
@@ -221,17 +216,17 @@ func (r *ServiceRegistry) register(svc Service, registration serviceRegistration
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	if _, exists := state.services[name]; exists {
+	if _, exists := state.names[name]; exists {
 		return fmt.Errorf("service %q already registered", name)
 	}
 	for _, alias := range registration.aliases {
 		if providers := state.providers[alias]; len(providers) > 0 {
-			return fmt.Errorf("fw: provider type %v already exposed by service %q", alias, providers[0].name)
+			return fmt.Errorf("provider type %v already exposed by service %q", alias, providers[0].name)
 		}
 	}
 
 	provider := serviceProvider{name: name, service: svc, owner: r.owner()}
-	state.services[name] = svc
+	state.names[name] = struct{}{}
 	state.providers[concrete] = append(state.providers[concrete], provider)
 	for _, alias := range registration.aliases {
 		state.providers[alias] = []serviceProvider{provider}
@@ -250,6 +245,36 @@ func (r *ServiceRegistry) providerFor(target reflect.Type) (serviceProvider, boo
 	return providers[0], true
 }
 
+// lookup returns the only service exposed as target that r may use.
+func (r *ServiceRegistry) lookup(target reflect.Type) (Service, error) {
+	state := r.sharedState()
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+
+	var service Service
+	var names []string
+	for _, provider := range state.providers[target] {
+		if r.canAccess(provider.owner) {
+			service = provider.service
+			names = append(names, provider.name)
+		}
+	}
+	switch {
+	case len(names) == 1:
+		return service, nil
+	case len(names) > 1:
+		return nil, fmt.Errorf(
+			"provider type %v is ambiguous across services %s; expose distinct interfaces with fw.As",
+			target,
+			strings.Join(names, ", "),
+		)
+	case len(state.providers[target]) > 0:
+		return nil, fmt.Errorf("module %q cannot access provider type %v from a module it does not import", r.owner(), target)
+	default:
+		return nil, fmt.Errorf("provider type %v is not registered", target)
+	}
+}
+
 func (r *ServiceRegistry) owner() ModuleName {
 	if r.scope == nil {
 		return ""
@@ -265,13 +290,14 @@ func (r *ServiceRegistry) canAccess(owner ModuleName) bool {
 	return allowed
 }
 
-func isNilService(svc Service) bool {
-	if svc == nil {
-		return true
-	}
-	value := reflect.ValueOf(svc)
+// isNil reports whether a service, module or transport is nil, or is an
+// interface that holds a nil pointer.
+func isNil(component any) bool {
+	value := reflect.ValueOf(component)
 	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
 		return value.IsNil()
 	default:
 		return false
@@ -283,49 +309,14 @@ func isNilService(svc Service) bool {
 func GetService[T any](reg *ServiceRegistry) (T, error) {
 	var zero T
 	if reg == nil {
-		return zero, errors.New("fw: service registry is nil")
+		return zero, errors.New("service registry is nil")
 	}
 
-	target := reflect.TypeFor[T]()
-	state := reg.sharedState()
-	state.mu.RLock()
-	registered := state.providers[target]
-	var service Service
-	matches := 0
-	for _, provider := range registered {
-		if reg.canAccess(provider.owner) {
-			service = provider.service
-			matches++
-		}
+	service, err := reg.lookup(reflect.TypeFor[T]())
+	if err != nil {
+		return zero, err
 	}
-	switch matches {
-	case 0:
-		state.mu.RUnlock()
-		if len(registered) > 0 && reg.scope != nil {
-			return zero, fmt.Errorf("fw: module %q cannot access provider type %v from a module it does not import", reg.scope.owner, target)
-		}
-		return zero, fmt.Errorf("fw: provider type %v is not registered", target)
-	case 1:
-		state.mu.RUnlock()
-		provider, ok := any(service).(T)
-		if !ok {
-			return zero, fmt.Errorf("fw: provider type %v has incompatible value %T", target, service)
-		}
-		return provider, nil
-	default:
-		names := make([]string, 0, matches)
-		for _, provider := range registered {
-			if reg.canAccess(provider.owner) {
-				names = append(names, provider.name)
-			}
-		}
-		state.mu.RUnlock()
-		return zero, fmt.Errorf(
-			"fw: provider type %v is ambiguous across services %s; expose distinct interfaces with fw.As",
-			target,
-			strings.Join(names, ", "),
-		)
-	}
+	return any(service).(T), nil // Register checked that it is one
 }
 
 // MustGetService retrieves a service from the registry and panics on failure.

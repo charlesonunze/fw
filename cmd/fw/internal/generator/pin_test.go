@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,30 +28,34 @@ func TestPinnedVersion(t *testing.T) {
 	}
 }
 
-func TestPinFWModulesRequiresTheCLIsVersion(t *testing.T) {
-	dir := t.TempDir()
-	writeGoModFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
-	setCLIVersion(t, "v0.6.0")
+func TestRequireFWPinsTheCLIsVersion(t *testing.T) {
+	for router, server := range map[string]string{
+		routerChi: "github.com/charlesonunze/fw/adapters/chi",
+		routerGin: "github.com/charlesonunze/fw/adapters/gin",
+		"":        "github.com/charlesonunze/fw/transport/grpc",
+	} {
+		dir := t.TempDir()
+		writeFixture(t, filepath.Join(dir, "go.mod"), "module example.com/app\n\ngo 1.26\n")
+		setCLIVersion(t, "v0.6.0")
 
-	var out bytes.Buffer
-	if err := pinFWModules(&out, dir, fwImportPath, adapterModule(routerChi)); err != nil {
-		t.Fatalf("pinFWModules() error = %v", err)
-	}
-	got := requirements(t, filepath.Join(dir, "go.mod"))
-	for _, path := range []string{fwImportPath, adapterModule(routerChi)} {
-		if got[path] != "v0.6.0" {
-			t.Errorf("go.mod requires %s %q, want v0.6.0", path, got[path])
+		var out bytes.Buffer
+		if err := requireFW(&out, dir, router, ""); err != nil {
+			t.Fatalf("requireFW(%q) error = %v", router, err)
 		}
-	}
-	if want := "  edit   go mod (fw v0.6.0)\n"; out.String() != want {
-		t.Errorf("pinFWModules() printed %q, want %q", out.String(), want)
+		want := map[string]string{"github.com/charlesonunze/fw": "v0.6.0", server: "v0.6.0"}
+		if got := requirements(t, filepath.Join(dir, "go.mod")); !maps.Equal(got, want) {
+			t.Errorf("requireFW(%q) made go.mod require %v, want %v", router, got, want)
+		}
+		if want := "  edit   go mod (fw v0.6.0)\n"; out.String() != want {
+			t.Errorf("requireFW(%q) printed %q, want %q", router, out.String(), want)
+		}
 	}
 }
 
 func TestPinFWModulesLeavesADevelopmentBuildToTidy(t *testing.T) {
 	dir := t.TempDir()
 	const goMod = "module example.com/app\n\ngo 1.26\n"
-	writeGoModFixture(t, filepath.Join(dir, "go.mod"), goMod)
+	writeFixture(t, filepath.Join(dir, "go.mod"), goMod)
 	setCLIVersion(t, "v0.0.0-20261221164805-57acb74f1e7e+dirty")
 
 	var out bytes.Buffer
@@ -82,7 +87,7 @@ func TestRequireGRPCTransportPinsItOnce(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			writeGoModFixture(t, "go.mod", tt.goMod)
+			writeFixture(t, "go.mod", tt.goMod)
 			setCLIVersion(t, "v0.6.0")
 
 			var out bytes.Buffer
@@ -103,13 +108,6 @@ func TestRequireGRPCTransportPinsItOnce(t *testing.T) {
 				t.Errorf("requireGRPCTransport() printed %q, want %q", out.String(), tt.printed)
 			}
 		})
-	}
-}
-
-func writeGoModFixture(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -156,7 +154,7 @@ func TestWarnAboutOtherRelease(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if tt.goMod != "" {
-				writeGoModFixture(t, filepath.Join(dir, "go.mod"), tt.goMod)
+				writeFixture(t, filepath.Join(dir, "go.mod"), tt.goMod)
 			}
 			setCLIVersion(t, tt.cli)
 			var out bytes.Buffer

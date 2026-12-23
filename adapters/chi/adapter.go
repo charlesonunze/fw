@@ -20,7 +20,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/charlesonunze/fw"
 	fwhttp "github.com/charlesonunze/fw/transport/http"
@@ -34,46 +33,39 @@ type Module interface {
 
 // Adapter registers module routes on a caller-configured Chi router.
 type Adapter struct {
-	r             chi.Router
-	routeContexts sync.Pool
+	router chi.Router
 }
 
-// NewAdapter connects r to an fw HTTP transport.
-func NewAdapter(r chi.Router) *Adapter {
-	return &Adapter{
-		r: r,
-		routeContexts: sync.Pool{New: func() any {
-			return chi.NewRouteContext()
-		}},
-	}
+// NewAdapter connects router to an fw HTTP transport.
+func NewAdapter(router chi.Router) *Adapter {
+	return &Adapter{router: router}
 }
 
-func (c *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if routeContext := chi.RouteContext(r.Context()); routeContext != nil {
-		c.r.ServeHTTP(w, r)
-		setRequestPattern(r, routeContext)
+		a.router.ServeHTTP(w, r)
+		if pattern := routeContext.RoutePattern(); pattern != "" {
+			r.Pattern = pattern
+		}
 		return
 	}
 
 	// Chi normally stores its route context on a request copy. Owning that
 	// context here lets the adapter propagate the final pattern to the caller.
-	routeContext := c.routeContexts.Get().(*chi.Context)
-	routeContext.Reset()
-	routeContext.Routes = c.r
-	routedRequest := r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, routeContext))
-	defer func() {
-		c.setResolvedRequestPattern(r, routeContext)
-		routeContext.Reset()
-		c.routeContexts.Put(routeContext)
-	}()
-	c.r.ServeHTTP(w, routedRequest)
+	// Each request gets a new one, so a goroutine that outlives its request
+	// can still read the URL parameters.
+	routeContext := chi.NewRouteContext()
+	routeContext.Routes = a.router
+	defer a.setPattern(r, routeContext)
+	a.router.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, routeContext)))
 }
 
-func (c *Adapter) setResolvedRequestPattern(r *http.Request, routeContext *chi.Context) {
+// setPattern stores the template of the matched route in r.
+func (a *Adapter) setPattern(r *http.Request, routeContext *chi.Context) {
 	pattern := routeContext.RoutePattern()
 	if pattern == "" || strings.HasSuffix(pattern, "/*") {
-		routeContext.Reset()
-		if resolved := c.r.Find(routeContext, r.Method, r.URL.Path); resolved != "" {
+		// Middleware may have answered before the whole route was matched.
+		if resolved := a.router.Find(chi.NewRouteContext(), r.Method, r.URL.Path); resolved != "" {
 			pattern = resolved
 		}
 	}
@@ -82,28 +74,22 @@ func (c *Adapter) setResolvedRequestPattern(r *http.Request, routeContext *chi.C
 	}
 }
 
-func setRequestPattern(r *http.Request, routeContext *chi.Context) {
-	if pattern := routeContext.RoutePattern(); pattern != "" {
-		r.Pattern = pattern
-	}
-}
-
 // RegisterModules registers native Chi modules and rejects other HTTP modules.
-func (c *Adapter) RegisterModules(modules []fw.Module) error {
-	if c == nil || c.r == nil {
+func (a *Adapter) RegisterModules(modules []fw.Module) error {
+	if a == nil || a.router == nil {
 		return errors.New("chi adapter requires a router")
 	}
-	return fwhttp.RegisterModules[chi.Router](modules, c.r)
+	return fwhttp.RegisterModules[chi.Router](modules, a.router)
 }
 
 // HasRoute reports whether the router has a route for method with exactly
 // pattern. The HTTP transport uses it to refuse routes that its health
 // endpoints would shadow.
-func (c *Adapter) HasRoute(method, pattern string) bool {
-	if c == nil || c.r == nil {
+func (a *Adapter) HasRoute(method, pattern string) bool {
+	if a == nil || a.router == nil {
 		return false
 	}
-	err := chi.Walk(c.r, func(routeMethod, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+	err := chi.Walk(a.router, func(routeMethod, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		if routeMethod == method && route == pattern {
 			return errRouteFound
 		}

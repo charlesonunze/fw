@@ -3,6 +3,7 @@ package generator
 import (
 	"bytes"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,9 +14,9 @@ func TestAddTransportAddsHTTPToAModuleWithoutOne(t *testing.T) {
 	for _, router := range []string{routerChi, routerGin} {
 		t.Run(router, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-				t.Fatal(err)
-			}
+			addModule(t, "order-item", ModuleConfig{Transport: ModuleTransportNone})
+			// Only a method makes a transport, not a function.
+			writeFixture(t, filepath.Join("internal", "modules", "orderitem", "routes.go"), "package orderitem\n\nfunc RegisterRoutes() {}\n")
 			module := filepath.Join("internal", "modules", "orderitem", "orderitem_module.go")
 			before, err := os.ReadFile(module)
 			if err != nil {
@@ -34,11 +35,9 @@ func TestAddTransportAddsHTTPToAModuleWithoutOne(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, err := render("orderitem_http.go", transportTemplate(ModuleTransportHTTP, router).tmpl, moduleData{
+			want, err := render("orderitem_http.go", transportTemplate(ModuleTransportHTTP, router).tmpl, templateData{
 				names:      names{Package: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
 				ModulePath: "example.com/app",
-				Transport:  ModuleTransportHTTP,
-				Router:     router,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -61,11 +60,7 @@ func TestAddTransportAddsGRPCToAnHTTPModule(t *testing.T) {
 	if err := checkProtoTools(); err != nil {
 		t.Skip(err)
 	}
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "user")
 	if err := AddTransport(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
 		t.Fatalf("AddTransport() error = %v", err)
 	}
@@ -152,6 +147,14 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 				filepath.Join("internal", "modules", "user", "user_module.go") + ` and set it in Register with "m.logger = deps.Logger"`,
 		},
 		{
+			name:      "no Module struct",
+			transport: ModuleTransportHTTP,
+			setup: func(t *testing.T) {
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_module.go"), "package user\n\ntype Module = int\n")
+			},
+			want: `module "user" declares no Module struct, which the new file adds methods to`,
+		},
+		{
 			name:      "no Service interface",
 			transport: ModuleTransportHTTP,
 			setup: func(t *testing.T) {
@@ -193,9 +196,9 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			transport: ModuleTransportHTTP,
 			setup: func(t *testing.T) {
 				generateModule(ModuleTransportNone)(t)
-				writeFixture(t, filepath.Join("internal", "modules", "user", "user_test.go"), "package user\n\ntype HTTPHandler struct{}\n")
+				writeFixture(t, filepath.Join("internal", "modules", "user", "user_test.go"), "package user\n\ntype httpHandler struct{}\n")
 			},
-			want: "package user would declare HTTPHandler twice",
+			want: "package user would declare httpHandler twice",
 		},
 		{
 			name:      "a missing module",
@@ -221,7 +224,7 @@ func (m *Module) Init(context.Context, *fw.Deps) error { return nil }
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("AddTransport() error = %v, want %q", err, tt.want)
 			}
-			if after := snapshotFiles(t); !equalSnapshots(before, after) {
+			if after := snapshotFiles(t); !maps.Equal(before, after) {
 				t.Fatalf("AddTransport() changed files when it refused:\nbefore %v\nafter  %v", before, after)
 			}
 		})
@@ -254,40 +257,6 @@ var _ context.Context
 func generateModule(transport string) func(t *testing.T) {
 	return func(t *testing.T) {
 		t.Helper()
-		if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: transport, Router: routerChi}); err != nil {
-			t.Fatal(err)
-		}
+		addModule(t, "user", ModuleConfig{Transport: transport, Router: routerChi})
 	}
-}
-
-// snapshotFiles returns every path under the working directory with its
-// content.
-func snapshotFiles(t *testing.T) map[string]string {
-	t.Helper()
-	files := map[string]string{}
-	err := filepath.WalkDir(".", func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			files[path+"/"] = ""
-			return err
-		}
-		content, err := os.ReadFile(path)
-		files[path] = string(content)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return files
-}
-
-func equalSnapshots(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for path, content := range a {
-		if other, ok := b[path]; !ok || other != content {
-			return false
-		}
-	}
-	return true
 }

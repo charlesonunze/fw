@@ -2,7 +2,6 @@ package generator
 
 import (
 	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,11 +96,7 @@ type Account struct {
 }
 
 func TestStandInCopiesTheContract(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "order-item")
 	for _, tt := range []struct{ transport, envVar, client string }{
 		{"http", "ORDER_ITEM_URL", "Timeout: 10 * time.Second"},
 		{"grpc", "ORDER_ITEM_ADDR", `credentials.NewClientTLSFromCert(nil, "")`},
@@ -166,12 +161,7 @@ func TestStandInsCompile(t *testing.T) {
 	}
 	t.Setenv("GOWORK", "off")
 	root := frameworkRoot(t)
-	project := t.TempDir()
-	t.Chdir(project)
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "user")
 	for path, content := range billingModule {
 		writeFixture(t, filepath.Join("internal", "modules", "billing", path), content)
 	}
@@ -188,9 +178,13 @@ import (
 
 func TestStandIn(t *testing.T) {
 	t.Setenv("ENV", "")
-	err := New().Register(&fw.Deps{Services: fw.NewServiceRegistry()})
+	unset := New()
+	err := unset.Register(&fw.Deps{Services: fw.NewServiceRegistry()})
 	if err == nil || !strings.Contains(err.Error(), "ENV is not set") {
 		t.Fatalf("Register() error = %v, want one naming ENV", err)
+	}
+	if err := unset.Close(); err != nil {
+		t.Errorf("Close() after a failed Register: %v", err)
 	}
 
 	t.Setenv("ENV", "ADDRESS")
@@ -209,6 +203,9 @@ func TestStandIn(t *testing.T) {
 	if !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("stub error = %v, want errors.ErrUnsupported", err)
 	}
+	if err := module.Health(t.Context()); err != nil {
+		t.Errorf("Health() error = %v", err)
+	}
 	if err := module.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)
 	}
@@ -217,7 +214,6 @@ func TestStandIn(t *testing.T) {
 `
 	for _, transport := range []string{"http", "grpc"} {
 		t.Run(transport, func(t *testing.T) {
-			t.Chdir(project)
 			workspace := t.TempDir()
 			writeFixture(t, filepath.Join(workspace, "go.mod"), `module example.com/standins
 
@@ -315,11 +311,7 @@ func TestNewStandInRejectsWhatItCantCopy(t *testing.T) {
 }
 
 func TestDecoupleWarnsAboutADependencyWithoutAStandIn(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	if err := NewModule(io.Discard, "order", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatal(err)
-	}
+	startProject(t, "order")
 	writeFixture(t, filepath.Join("internal", "modules", "ledger", "ledger.go"), "package ledger\n\ntype Entry struct{}\n")
 	writeFixture(t, filepath.Join("internal", "modules", "order", "order_ledger.go"), `package order
 
@@ -358,16 +350,13 @@ func TestDecoupledModuleUsesItsStandIns(t *testing.T) {
 		{"grpc", "USER_ADDR"},
 	} {
 		t.Run(tt.transport, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			startProject(t)
 			cfg := ModuleConfig{Router: routerChi}
 			if tt.transport == "grpc" {
 				cfg.Transport = ModuleTransportNone
 			}
 			for _, name := range []string{"user", "order"} {
-				if err := NewModule(io.Discard, name, "example.com/app", cfg); err != nil {
-					t.Fatal(err)
-				}
+				addModule(t, name, cfg)
 			}
 			if tt.transport == "grpc" {
 				writeFixture(t, filepath.Join("internal", "modules", "order", "order_grpc.go"), `package order
@@ -469,13 +458,7 @@ func (m *Module) owner(ctx context.Context, id string) (*user.User, error) {
 }
 
 func TestDecoupleReportsWhatTheStandInsLack(t *testing.T) {
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
-	for _, name := range []string{"user", "order"} {
-		if err := NewModule(io.Discard, name, "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	startProject(t, "user", "order")
 	writeFixture(t, filepath.Join("internal", "modules", "order", "order_users.go"), `package order
 
 import (

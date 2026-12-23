@@ -15,14 +15,11 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 	t.Setenv("GOWORK", "off")
 	for _, router := range []string{routerChi, routerGin} {
 		t.Run(router, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			startProject(t)
 			if err := writeRouterMetadata(".", router); err != nil {
 				t.Fatal(err)
 			}
-			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{}); err != nil {
-				t.Fatal(err)
-			}
+			addModule(t, "user", ModuleConfig{})
 			writeDecoupleAssetFixture(t)
 			output := filepath.Join("microservices", "user")
 			if err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: output, Port: ":8081", Transport: "http", LocalFW: frameworkRoot(t)}); err != nil {
@@ -44,9 +41,7 @@ func TestNativeHTTPDecoupling(t *testing.T) {
 
 func TestDecoupleRejectsWrongNativeRouterBeforeWriting(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerGin}); err != nil {
-		t.Fatal(err)
-	}
+	addModule(t, "user", ModuleConfig{Router: routerGin})
 	err := DecoupleModule(io.Discard, "user", "example.com/app", DecoupleConfig{ModulePath: "example.com/user-service", Output: "output", Port: ":8081", Transport: "http", Router: routerChi})
 	if err == nil || !strings.Contains(err.Error(), "fwchi.Module") {
 		t.Fatalf("error = %v", err)

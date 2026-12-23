@@ -18,8 +18,6 @@ func TestNewModuleRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 		{"repository", "package repository would declare Repository twice"},
 		{"name", "package name would declare Name twice"},
 		{"memory-repository", "would declare MemoryRepository twice"},
-		{"http-handler", "would declare HTTPHandler twice"},
-		{"new-http-handler", "would declare NewHTTPHandler twice"},
 		{"err-not-found", "would declare ErrNotFound twice"},
 		{"new", "new is predeclared in Go"},
 		{"error", "error is predeclared in Go"},
@@ -91,10 +89,7 @@ func TestNewServiceRejectsNamesThatBreakGeneratedCode(t *testing.T) {
 // services, so they can't share a package name.
 func TestModuleAndServiceCannotShareAPackageWithoutAModulesFile(t *testing.T) {
 	t.Run("service after module", func(t *testing.T) {
-		t.Chdir(t.TempDir())
-		if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-			t.Fatal(err)
-		}
+		startProject(t, "order-item")
 		err := NewService(io.Discard, "order_item", "example.com/app")
 		if err == nil || !strings.Contains(err.Error(), "module internal/modules/orderitem already exists") {
 			t.Fatalf("NewService() error = %v, want an existing module error", err)
@@ -199,7 +194,11 @@ func TestCheckGeneratedRejectsClashingImports(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkGenerated([]renderedFile{{path: "user_test.go", content: []byte(tt.source)}})
+			file, err := parseGo("user_test.go", []byte(tt.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = checkGenerated([]*projectFile{file})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("checkGenerated() error = %v, want %q", err, tt.want)
 			}

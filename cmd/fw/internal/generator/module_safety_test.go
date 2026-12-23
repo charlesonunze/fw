@@ -26,8 +26,7 @@ func TestGeneratedModuleSafety(t *testing.T) {
 					t.Skip(err)
 				}
 			}
-			t.Chdir(t.TempDir())
-			writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26.9\n")
+			startProject(t)
 			if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{
 				Transport: tt.transport, Router: tt.router,
 			}); err != nil {
@@ -37,9 +36,10 @@ func TestGeneratedModuleSafety(t *testing.T) {
 			writeFixture(t, filepath.Join(base, "user_repository_test.go"), generatedRepositoryTests)
 			switch tt.transport {
 			case ModuleTransportHTTP:
-				if err := writeTemplate(filepath.Join(base, "user_http_test.go"), generatedHTTPTests, moduleData{Router: tt.router}); err != nil {
-					t.Fatal(err)
+				if tt.router == routerGin {
+					writeFixture(t, filepath.Join(base, "user_model.go"), "package user\n\ntype User struct {\n\tID string `json:\"id\"`\n\tEmail string `json:\"email\" binding:\"required\"`\n}\n")
 				}
+				writeTemplateFixture(t, filepath.Join(base, "user_http_test.go"), generatedHTTPTests, struct{ Router string }{tt.router})
 			case ModuleTransportGRPC:
 				writeFixture(t, filepath.Join(base, "user_grpc_test.go"), generatedGRPCTests)
 			}
@@ -127,6 +127,16 @@ func TestMemoryRepositoryConcurrentOwnership(t *testing.T) {
 		})
 	}
 	workers.Wait()
+}
+
+func TestModuleWithoutItsService(t *testing.T) {
+	module := &Module{}
+	if err := module.Close(); err != nil { t.Errorf("Close after a failed Register: %v", err) }
+	defer func() {
+		// fw reports a check that panics as failed.
+		if recover() == nil { t.Error("Health says that a module without its service is ready") }
+	}()
+	_ = module.Health(t.Context())
 }
 
 type resultRepository struct {
@@ -253,9 +263,10 @@ func TestHTTPGetByID(t *testing.T) {
 }
 
 func TestHTTPCreate(t *testing.T) {
+	const validUser = ` + "`" + `{"email": "ada@example.com"}` + "`" + `
 	t.Run("created", func(t *testing.T) {
 		repo := NewMemoryRepository()
-		recorder, logged := serve(t, repo, httptest.NewRequest(http.MethodPost, "/user", strings.NewReader("{}")))
+		recorder, logged := serve(t, repo, httptest.NewRequest(http.MethodPost, "/user", strings.NewReader(validUser)))
 		if recorder.Code != http.StatusCreated {
 			t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusCreated, recorder.Body)
 		}
@@ -277,9 +288,12 @@ func TestHTTPCreate(t *testing.T) {
 		message string
 		logged error
 	}{
-		{"invalid JSON", "{", 0, nil, http.StatusBadRequest, "invalid JSON body", nil},
+		{"invalid JSON", "{", 0, nil, http.StatusBadRequest, "invalid request body", nil},
+		{{- if eq .Router "gin" }}
+		{"missing field", "{}", 0, nil, http.StatusBadRequest, "invalid request body", nil},
+		{{- end }}
 		{"too large", ` + "`" + `{"id": "` + "`" + ` + strings.Repeat("x", 64) + ` + "`" + `"}` + "`" + `, 16, nil, http.StatusRequestEntityTooLarge, "request body too large", nil},
-		{"backend failure", "{}", 0, backend, http.StatusInternalServerError, "internal server error", backend},
+		{"backend failure", validUser, 0, backend, http.StatusInternalServerError, "internal server error", backend},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -337,7 +351,7 @@ func TestGRPCGetUser(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logger := &recordingLogger{}
-			handler := NewGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}), slog.New(logger))
+			handler := newGRPCHandler(NewService(&resultRepository{entity: &User{ID: "123"}, err: tt.err}), slog.New(logger))
 			response, err := handler.GetUser(t.Context(), &userpb.GetUserRequest{Id: "123"})
 			if status.Code(err) != tt.code { t.Fatalf("code = %s, want %s; error=%v", status.Code(err), tt.code, err) }
 			checkLogged(t, logger.logged(), tt.logged)
@@ -356,7 +370,7 @@ func TestGRPCGetUser(t *testing.T) {
 func TestGRPCCreateUser(t *testing.T) {
 	repo := NewMemoryRepository()
 	logger := &recordingLogger{}
-	response, err := NewGRPCHandler(NewService(repo), slog.New(logger)).CreateUser(t.Context(), &userpb.CreateUserRequest{})
+	response, err := newGRPCHandler(NewService(repo), slog.New(logger)).CreateUser(t.Context(), &userpb.CreateUserRequest{})
 	if err != nil { t.Fatal(err) }
 	if _, err := repo.FindByID(t.Context(), response.GetId()); err != nil {
 		t.Fatalf("created user %q isn't stored: %v", response.GetId(), err)
@@ -364,7 +378,7 @@ func TestGRPCCreateUser(t *testing.T) {
 	checkLogged(t, logger.logged(), nil)
 
 	backend := errors.New("postgres password=private")
-	handler := NewGRPCHandler(NewService(&resultRepository{err: backend}), slog.New(logger))
+	handler := newGRPCHandler(NewService(&resultRepository{err: backend}), slog.New(logger))
 	if _, err := handler.CreateUser(t.Context(), &userpb.CreateUserRequest{}); status.Code(err) != codes.Internal {
 		t.Fatalf("code = %s, want %s; error=%v", status.Code(err), codes.Internal, err)
 	}

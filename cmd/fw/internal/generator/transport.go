@@ -1,15 +1,13 @@
 package generator
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"os"
-	"path/filepath"
-	"strings"
+	"slices"
 )
 
 // AddTransport adds a transport to a module that exists: an HTTP handler for
@@ -17,12 +15,6 @@ import (
 // checks the new files together with the module's own before it writes any,
 // and prints what it did to w.
 func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err error) {
-	if _, err := parseName(name); err != nil {
-		return err
-	}
-	if err := validateModulePath(modPath); err != nil {
-		return err
-	}
 	var router string
 	switch config.Transport {
 	case ModuleTransportHTTP:
@@ -33,18 +25,11 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 	default:
 		return fmt.Errorf("unsupported transport %q: use http or grpc", config.Transport)
 	}
-	n, err := existingModule(name)
+	m, err := existingModule(name)
 	if err != nil {
 		return err
 	}
-	existing, err := readModuleFiles(n)
-	if err != nil {
-		return err
-	}
-	if err := checkTransportAbsent(n, existing, config.Transport); err != nil {
-		return err
-	}
-	if err := checkTransportNeeds(n, existing); err != nil {
+	if err := cmp.Or(checkTransportAbsent(m, config.Transport), checkTransportNeeds(m)); err != nil {
 		return err
 	}
 	if config.Transport == ModuleTransportGRPC {
@@ -53,54 +38,61 @@ func AddTransport(w io.Writer, name, modPath string, config ModuleConfig) (err e
 		}
 	}
 
-	data := moduleData{names: n, ModulePath: modPath, Transport: config.Transport, Router: router}
-	files, err := renderModuleFiles(data, []moduleTemplate{transportTemplate(config.Transport, router)})
+	data := templateData{names: m.names, ModulePath: modPath}
+	handler, err := renderHandler(m, transportTemplate(config.Transport, router), data)
 	if err != nil {
-		return err
+		return fmt.Errorf("can't add %s to module %q: %w", transportLabel(config.Transport), m.Kebab, err)
 	}
-	for _, file := range files {
-		if _, err := os.Lstat(file.path); err == nil {
-			return fmt.Errorf("can't add %s to module %q: %s already exists", transportLabel(config.Transport), n.Kebab, file.path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect %s: %w", file.path, err)
-		}
-	}
-	if err := checkGenerated(append(existing, files...)); err != nil {
-		return fmt.Errorf("can't add %s to module %q: %w", transportLabel(config.Transport), n.Kebab, err)
-	}
-	var proto renderedFile
-	protoFile, _ := protoPaths(n)
+	var proto *projectFile
 	if config.Transport == ModuleTransportGRPC {
-		if proto, err = renderProto(n, protoFile, protoData{names: n, ModulePath: modPath}); err != nil {
+		if proto, err = renderProto(data); err != nil {
 			return err
 		}
 	}
 
-	if err := writeRendered(w, files); err != nil {
+	if err := createFiles(w, "", handler); err != nil {
 		return err
 	}
 	defer func() {
-		if err == nil {
-			return
-		}
-		for _, file := range files {
-			if removeErr := os.Remove(file.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				err = errors.Join(err, fmt.Errorf("remove incomplete file %s: %w", file.path, removeErr))
-			}
+		if err != nil {
+			err = errors.Join(err, os.Remove(handler.path))
 		}
 	}()
 	if config.Transport == ModuleTransportGRPC {
-		if err = writeProto(w, proto, modPath); err != nil {
+		if err := writeProto(w, proto, modPath); err != nil {
 			return err
 		}
 		requireGRPCTransport(w)
-		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", n.Kebab, n.Package, n.Pascal)
-		fmt.Fprintf(w, "Ensure cmd/main.go configures a github.com/charlesonunze/fw/transport/grpc transport.\n")
-		fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+		fmt.Fprintf(w, "\nModule %q now serves gRPC as %s.v1.%sService\n", m.Kebab, m.Package, m.Pascal)
+		printGRPCSteps(w)
 		return nil
 	}
-	fmt.Fprintf(w, "\nModule %q now serves HTTP at /%s\n\n", n.Kebab, n.Kebab)
+	fmt.Fprintf(w, "\nModule %q now serves HTTP at /%s\n\n", m.Kebab, m.Kebab)
 	return nil
+}
+
+// printGRPCSteps says what's left to do once a module serves gRPC.
+func printGRPCSteps(w io.Writer) {
+	fmt.Fprintf(w, "Ensure cmd/main.go configures a %s transport.\n", grpcTransportModule)
+	fmt.Fprintf(w, "Run 'go mod tidy' to add the generated gRPC dependencies.\n\n")
+}
+
+// renderHandler renders the file that serves m over a transport. It refuses
+// one that exists, and one that declares a name the module's own files, or
+// their tests, declare already.
+func renderHandler(m *moduleSource, template fileTemplate, data templateData) (*projectFile, error) {
+	handler, err := render(modulePrefix(m.names)+template.suffix, template.tmpl, data)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAbsent(handler.path, fmt.Errorf("%s already exists", handler.path)); err != nil {
+		return nil, err
+	}
+	tests, err := readGoDir(moduleDir(m.Dir), true)
+	if err != nil {
+		return nil, err
+	}
+	return handler, checkGenerated(slices.Concat(m.files, tests, []*projectFile{handler}))
 }
 
 func transportLabel(transport string) string {
@@ -110,46 +102,26 @@ func transportLabel(transport string) string {
 	return "HTTP"
 }
 
-// readModuleFiles reads a module's Go files, its tests included.
-func readModuleFiles(n names) ([]renderedFile, error) {
-	dir := moduleDir(n)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read module %s: %w", dir, err)
+// registerMethod returns the name of the method that serves a module over
+// transport.
+func registerMethod(transport string) string {
+	if transport == ModuleTransportGRPC {
+		return "RegisterGRPC"
 	}
-	var files []renderedFile
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		if !entry.Type().IsRegular() {
-			return nil, fmt.Errorf("refuse to read non-regular Go file %s", path)
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
-		}
-		files = append(files, renderedFile{path: path, content: content})
-	}
-	return files, nil
+	return "RegisterRoutes"
 }
 
-// checkTransportAbsent refuses a module that already has the transport: a
-// file of its package declares the method the transport calls.
-func checkTransportAbsent(n names, files []renderedFile, transport string) error {
-	method := "RegisterRoutes"
-	if transport == ModuleTransportGRPC {
-		method = "RegisterGRPC"
-	}
-	return eachModuleFile(n, files, func(path string, file *ast.File) error {
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name.Name == method {
-				return fmt.Errorf("module %q already has %s: %s declares %s", n.Kebab, transportLabel(transport), path, method)
-			}
+// checkTransportAbsent refuses a module that already has the transport. Any
+// type of its package may declare the method, since Module can get it from a
+// handler that it embeds.
+func checkTransportAbsent(m *moduleSource, transport string) error {
+	method := registerMethod(transport)
+	for file, function := range m.functions() {
+		if function.Recv != nil && function.Name.Name == method {
+			return fmt.Errorf("module %q already has %s: %s declares %s", m.Kebab, transportLabel(transport), file.path, method)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // checkTransportNeeds refuses a module that lacks what a transport file
@@ -157,97 +129,51 @@ func checkTransportAbsent(n names, files []renderedFile, transport string) error
 // fields, a Service interface with Create and GetByID, and ErrNotFound.
 // Everything else about the module is up to its author. A module made by
 // fw v0.5 lacks the logger field.
-func checkTransportNeeds(n names, files []renderedFile) error {
-	var modulePath, servicePath string
-	fields, methods, declared := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	embedsLocal := false
-	err := eachModuleFile(n, files, func(filePath string, file *ast.File) error {
-		for _, name := range packageDeclarations(file) {
-			declared[name] = true
-		}
-		for _, decl := range file.Decls {
-			gen, ok := decl.(*ast.GenDecl)
-			if !ok || gen.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range gen.Specs {
-				typeSpec := spec.(*ast.TypeSpec)
-				switch typ := typeSpec.Type.(type) {
-				case *ast.StructType:
-					if typeSpec.Name.Name != "Module" {
-						continue
-					}
-					modulePath = filePath
-					for _, field := range typ.Fields.List {
-						for _, ident := range field.Names {
-							fields[ident.Name] = true
-						}
-					}
-				case *ast.InterfaceType:
-					if typeSpec.Name.Name != "Service" {
-						continue
-					}
-					servicePath = filePath
-					for _, method := range typ.Methods.List {
-						for _, ident := range method.Names {
-							methods[ident.Name] = true
-						}
-						// An embedded interface of the package's own may supply
-						// the methods.
-						if _, local := method.Type.(*ast.Ident); local && len(method.Names) == 0 {
-							embedsLocal = true
-						}
-					}
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
+func checkTransportNeeds(m *moduleSource) error {
+	module, ok := m.types["Module"]
+	var structure *ast.StructType
+	if ok {
+		structure, _ = module.spec.Type.(*ast.StructType)
 	}
-	if modulePath == "" {
-		return fmt.Errorf("module %q declares no Module struct, which the new file adds methods to", n.Kebab)
+	if structure == nil {
+		return fmt.Errorf("module %q declares no Module struct, which the new file adds methods to", m.Kebab)
 	}
 	for _, field := range []struct{ name, declaration, assignment string }{
 		{"service", "service Service", "m.service = NewService(...)"},
 		{"logger", "logger *slog.Logger", "m.logger = deps.Logger"},
 	} {
-		if !fields[field.name] {
+		if !hasField(structure.Fields, field.name) {
 			return fmt.Errorf(
 				"module %q has no %s field, which the new file uses: add %q to the Module struct in %s and set it in Register with %q, as fw gen module does",
-				n.Kebab, field.name, field.declaration, modulePath, field.assignment,
+				m.Kebab, field.name, field.declaration, module.file.path, field.assignment,
 			)
 		}
 	}
-	if servicePath == "" {
-		return fmt.Errorf("module %q declares no Service interface, which the new file calls: add one with Create and GetByID, as fw gen module does", n.Kebab)
+
+	service, ok := m.interfaceNamed("Service")
+	if !ok {
+		return fmt.Errorf("module %q declares no Service interface, which the new file calls: add one with Create and GetByID, as fw gen module does", m.Kebab)
 	}
+	// An embedded interface of the package's own may supply the methods.
+	embedsLocal := slices.ContainsFunc(service.Methods.List, func(field *ast.Field) bool {
+		_, local := field.Type.(*ast.Ident)
+		return local && len(field.Names) == 0
+	})
 	for _, method := range []string{"Create", "GetByID"} {
-		if !methods[method] && !embedsLocal {
-			return fmt.Errorf("module %q has no %s method in its Service interface in %s, which the new file calls", n.Kebab, method, servicePath)
+		if !embedsLocal && !hasField(service.Methods, method) {
+			return fmt.Errorf("module %q has no %s method in its Service interface in %s, which the new file calls", m.Kebab, method, m.types["Service"].file.path)
 		}
 	}
-	if !declared["ErrNotFound"] {
-		return fmt.Errorf("module %q declares no ErrNotFound, which the new file checks for: add var ErrNotFound = errors.New(%q)", n.Kebab, n.Kebab+" not found")
+
+	if !declares(m.files, "ErrNotFound") {
+		return fmt.Errorf("module %q declares no ErrNotFound, which the new file checks for: add var ErrNotFound = errors.New(%q)", m.Kebab, m.Kebab+" not found")
 	}
 	return nil
 }
 
-// eachModuleFile parses the files of a module's own package, skipping
-// external tests, and calls fn for each.
-func eachModuleFile(n names, files []renderedFile, fn func(path string, file *ast.File) error) error {
-	for _, rendered := range files {
-		file, err := parser.ParseFile(token.NewFileSet(), rendered.path, rendered.content, parser.SkipObjectResolution)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", rendered.path, err)
-		}
-		if file.Name.Name != n.Package || strings.HasSuffix(rendered.path, "_test.go") {
-			continue
-		}
-		if err := fn(rendered.path, file); err != nil {
-			return err
-		}
-	}
-	return nil
+// hasField reports whether fields declares name.
+func hasField(fields *ast.FieldList, name string) bool {
+	return slices.ContainsFunc(fields.List, func(field *ast.Field) bool {
+		return slices.ContainsFunc(field.Names, func(ident *ast.Ident) bool { return ident.Name == name })
+	})
 }

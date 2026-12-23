@@ -13,11 +13,7 @@ import (
 )
 
 func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 
 	base := filepath.Join("internal", "modules", "user")
 	want := []string{
@@ -83,7 +79,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 			t.Errorf("generated module missing %q:\n%s", declaration, wiring)
 		}
 	}
-	for _, unexpected := range []string{"RegisterRoutes", "HTTPHandler", "chi"} {
+	for _, unexpected := range []string{"RegisterRoutes", "httpHandler", "chi"} {
 		if strings.Contains(string(wiring), unexpected) {
 			t.Errorf("generated module file holds transport code %q:\n%s", unexpected, wiring)
 		}
@@ -114,11 +110,11 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 	}
 	for _, declaration := range []string{
 		"func (m *Module) RegisterRoutes(r chi.Router)",
-		"h := NewHTTPHandler(m.service, m.logger)",
+		"h := newHTTPHandler(m.service, m.logger)",
 		`r.Route("/user", func(r chi.Router) {`,
 		`r.Post("/", h.Create)`,
 		`r.Get("/{id}", h.GetByID)`,
-		"func NewHTTPHandler(service Service, logger *slog.Logger) *HTTPHandler",
+		"func newHTTPHandler(service Service, logger *slog.Logger) *httpHandler",
 	} {
 		if !strings.Contains(string(handler), declaration) {
 			t.Errorf("generated HTTP handler missing %q:\n%s", declaration, handler)
@@ -128,9 +124,7 @@ func TestNewModuleCreatesFlatPrefixedPackage(t *testing.T) {
 
 func TestNewModuleGeneratesAServiceTest(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := NewModule(io.Discard, "order-item", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatal(err)
-	}
+	addModule(t, "order-item", ModuleConfig{Transport: ModuleTransportNone})
 	content, err := os.ReadFile(filepath.Join("internal", "modules", "orderitem", "orderitem_service_test.go"))
 	if err != nil {
 		t.Fatal(err)
@@ -157,11 +151,9 @@ func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
 		{ModuleTransportGRPC, ""},
 		{ModuleTransportNone, ""},
 	} {
-		data := moduleData{
+		data := templateData{
 			names:      names{Package: "orderitem", Pascal: "OrderItem", Kebab: "order-item", Camel: "orderItem"},
 			ModulePath: "example.com/app",
-			Transport:  transport.transport,
-			Router:     transport.router,
 		}
 		files, err := renderModuleFiles(data, moduleTemplates(transport.transport, transport.router))
 		if err != nil {
@@ -183,10 +175,7 @@ func TestModuleFileIsTheSameForEveryTransport(t *testing.T) {
 
 func TestNewModuleCreatesTransportlessModule(t *testing.T) {
 	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "worker", "example.com/app", ModuleConfig{Transport: ModuleTransportNone}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	addModule(t, "worker", ModuleConfig{Transport: ModuleTransportNone})
 
 	base := filepath.Join("internal", "modules", "worker")
 	entries, err := os.ReadDir(base)
@@ -225,12 +214,8 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 	if err := checkProtoTools(); err != nil {
 		t.Skip(err)
 	}
-	t.Chdir(t.TempDir())
-	writeFixture(t, "go.mod", "module example.com/app\n\ngo 1.26\n")
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Transport: ModuleTransportGRPC}); err != nil {
-		t.Fatalf("NewModule() error = %v", err)
-	}
+	startProject(t)
+	addModule(t, "user", ModuleConfig{Transport: ModuleTransportGRPC})
 
 	for _, path := range []string{
 		filepath.Join("proto", "user", "v1", "user.proto"),
@@ -259,12 +244,12 @@ func TestNewModuleCreatesGRPCModule(t *testing.T) {
 		t.Fatalf("ReadFile(user_grpc.go) error = %v", err)
 	}
 	for _, declaration := range []string{
-		"type GRPCHandler struct",
-		"func NewGRPCHandler(service Service, logger *slog.Logger) *GRPCHandler",
+		"type grpcHandler struct",
+		"func newGRPCHandler(service Service, logger *slog.Logger) *grpcHandler",
 		"func (m *Module) RegisterGRPC(server *grpc.Server)",
-		"userpb.RegisterUserServiceServer(server, NewGRPCHandler(m.service, m.logger))",
-		"func (h *GRPCHandler) CreateUser(",
-		"func (h *GRPCHandler) GetUser(",
+		"userpb.RegisterUserServiceServer(server, newGRPCHandler(m.service, m.logger))",
+		"func (h *grpcHandler) CreateUser(",
+		"func (h *grpcHandler) GetUser(",
 		"var _ fwgrpc.Module = (*Module)(nil)",
 	} {
 		if !strings.Contains(string(handler), declaration) {
@@ -286,8 +271,8 @@ func TestTransportFilesAssertTheirTransportsModule(t *testing.T) {
 		{ModuleTransportHTTP, routerGin, `fwrouter "github.com/charlesonunze/fw/adapters/gin"`},
 		{ModuleTransportGRPC, "", `fwgrpc "github.com/charlesonunze/fw/transport/grpc"`},
 	} {
-		data := moduleData{names: n, ModulePath: "example.com/app", Transport: tt.transport, Router: tt.router}
-		files, err := renderModuleFiles(data, []moduleTemplate{transportTemplate(tt.transport, tt.router)})
+		data := templateData{names: n, ModulePath: "example.com/app"}
+		files, err := renderModuleFiles(data, []fileTemplate{transportTemplate(tt.transport, tt.router)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,11 +351,7 @@ func TestModuleTransportValidation(t *testing.T) {
 }
 
 func TestNewModuleRejectsExistingModule(t *testing.T) {
-	t.Chdir(t.TempDir())
-
-	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err != nil {
-		t.Fatalf("first NewModule() error = %v", err)
-	}
+	startProject(t, "user")
 	if err := NewModule(io.Discard, "user", "example.com/app", ModuleConfig{Router: routerChi}); err == nil {
 		t.Fatal("second NewModule() error = nil, want existing module error")
 	}

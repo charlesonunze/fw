@@ -39,6 +39,16 @@ func silenceUsageAtRun(cmd *cobra.Command) {
 	}
 }
 
+// projectModulePath returns the Go module path of the project in the current
+// directory.
+func projectModulePath() (string, error) {
+	modPath, err := generator.DetectModulePath(".")
+	if err != nil {
+		return "", fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+	}
+	return modPath, nil
+}
+
 func newVersionCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",

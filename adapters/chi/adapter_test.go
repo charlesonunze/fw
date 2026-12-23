@@ -185,6 +185,21 @@ func TestServeHTTPPreservesPatternWhenNoChiRouteMatches(t *testing.T) {
 	}
 }
 
+func TestRouteParametersOutliveTheRequest(t *testing.T) {
+	router := chi.NewRouter()
+	var requests []*http.Request
+	router.Get("/users/{userID}", func(_ http.ResponseWriter, r *http.Request) { requests = append(requests, r) })
+	adapter := NewAdapter(router)
+	for _, id := range []string{"1", "2"} {
+		adapter.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/users/"+id, nil))
+	}
+	for i, want := range []string{"1", "2"} {
+		if got := chi.URLParam(requests[i], "userID"); got != want {
+			t.Errorf("userID of request %s after it ended = %q", want, got)
+		}
+	}
+}
+
 func transportDeps(modules ...fw.Module) fw.TransportDeps {
 	return fw.TransportDeps{
 		Modules: modules,

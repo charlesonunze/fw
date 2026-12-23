@@ -3,16 +3,18 @@ package generator
 import (
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 
-	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
 )
 
+// The gRPC transport and each router's adapter are modules of their own, in
+// fw's repository.
+const grpcTransportModule = fwImportPath + "/transport/grpc"
+
 // adapterModule returns the module path of a router's adapter.
 func adapterModule(router string) string {
-	return "github.com/charlesonunze/fw/adapters/" + router
+	return fwImportPath + "/adapters/" + router
 }
 
 // pinnedVersion returns the version of fw's modules that generated code
@@ -59,13 +61,9 @@ func requireGRPCTransport(w io.Writer) {
 }
 
 func pinGRPCTransport(w io.Writer) error {
-	content, err := os.ReadFile("go.mod")
+	file, err := readGoMod("go.mod")
 	if err != nil {
-		return fmt.Errorf("read go.mod: %w", err)
-	}
-	file, err := modfile.Parse("go.mod", content, nil)
-	if err != nil {
-		return fmt.Errorf("parse go.mod: %w", err)
+		return err
 	}
 	for _, replace := range file.Replace {
 		if replace.Old.Path == fwImportPath || replace.Old.Path == grpcTransportModule {
@@ -90,12 +88,7 @@ func WarnAboutOtherRelease(w io.Writer, dir string) {
 	if cli == "" {
 		return
 	}
-	path := filepath.Join(dir, "go.mod")
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	file, err := modfile.Parse(path, content, nil)
+	file, err := readGoMod(filepath.Join(dir, "go.mod"))
 	if err != nil {
 		return
 	}

@@ -1,11 +1,12 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 
-	"github.com/charlesonunze/fw/cmd/fw/internal/hotreload"
+	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
 
 	"github.com/spf13/cobra"
 )
@@ -29,20 +30,16 @@ func newDevCommand() *cobra.Command {
 				cmd.PrintErrln()
 				cmd.PrintErrln("  go install " + airRelease)
 				cmd.PrintErrln()
-				return fmt.Errorf("air not found in PATH")
+				return errors.New("air not found in PATH")
 			}
 
-			created, err := hotreload.EnsureConfig(".")
-			if err != nil {
+			if err := generator.EnsureAirConfig(cmd.OutOrStdout(), "."); err != nil {
 				return err
-			}
-			if created {
-				cmd.Printf("  create %s\n", hotreload.ConfigFile)
 			}
 
 			// Air reads its own flags up to --, and passes what follows to
 			// the app.
-			airArgs := []string{"-c", hotreload.ConfigFile}
+			airArgs := []string{"-c", generator.AirConfigFile}
 			if len(args) > 0 {
 				airArgs = append(append(airArgs, "--"), args...)
 			}

@@ -72,10 +72,8 @@ func validateOutputPath(output, source string) error {
 	if resolvedOutput == filepath.Clean(resolvedCurrent) || resolvedOutput == volumeRoot {
 		return fmt.Errorf("unsafe output path %q: choose a new subdirectory", output)
 	}
-	if _, err := os.Lstat(absolute); err == nil {
-		return fmt.Errorf("output path %q already exists", output)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect output path %q: %w", output, err)
+	if err := checkAbsent(absolute, fmt.Errorf("output path %q already exists", output)); err != nil {
+		return err
 	}
 	if source == "" {
 		return nil
@@ -160,13 +158,13 @@ func pathWithin(parent, child string) bool {
 	return relative == "." || relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-func validatePort(address string) (string, error) {
-	if len(address) < 2 || address[0] != ':' || strings.Count(address, ":") != 1 {
-		return "", fmt.Errorf("invalid listen address %q: use :<port>", address)
+func validatePort(address string) error {
+	port, ok := strings.CutPrefix(address, ":")
+	if !ok {
+		return fmt.Errorf("invalid --port %q: start it with a colon, as in :8081", address)
 	}
-	port, err := strconv.Atoi(address[1:])
-	if err != nil || port < 1 || port > 65535 {
-		return "", fmt.Errorf("invalid listen address %q: port must be between 1 and 65535", address)
+	if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+		return fmt.Errorf("invalid --port %q: use a port from :1 to :65535", address)
 	}
-	return strconv.Itoa(port), nil
+	return nil
 }

@@ -10,15 +10,13 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const healthServiceName = "grpc.health.v1.Health"
-
 type healthServer struct {
 	grpc_health_v1.UnimplementedHealthServer
 	evaluate func(context.Context) fw.HealthReport
 }
 
 func registerHealth(server *grpc.Server, evaluate func(context.Context) fw.HealthReport) {
-	if _, registered := server.GetServiceInfo()[healthServiceName]; registered {
+	if _, registered := server.GetServiceInfo()[grpc_health_v1.Health_ServiceDesc.ServiceName]; registered {
 		return
 	}
 	grpc_health_v1.RegisterHealthServer(server, &healthServer{evaluate: evaluate})

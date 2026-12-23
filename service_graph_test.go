@@ -5,11 +5,12 @@ import (
 	"errors"
 	"math/rand/v2"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// fakeService implements each of these interfaces, for As and DependsOn.
 
 type graphDatabase interface {
 	Service
@@ -36,64 +37,11 @@ type graphJobs interface {
 	graphJobs()
 }
 
-type graphService struct {
-	name       string
-	recorder   *eventRecorder
-	runStarted chan struct{}
-	runErr     error
-	stopErr    error
-	closeErr   error
-}
-
-type graphFinalizer struct {
-	graphService
-}
-
-func (s *graphFinalizer) Finalize(context.Context) error {
-	if s.recorder != nil {
-		s.recorder.add("finalize service " + s.name)
-	}
-	return nil
-}
-
-func (s *graphService) Name() string               { return s.name }
-func (*graphService) Health(context.Context) error { return nil }
-func (*graphService) graphDatabase()               {}
-func (*graphService) graphStore()                  {}
-func (*graphService) graphCache()                  {}
-func (*graphService) graphBroker()                 {}
-func (*graphService) graphJobs()                   {}
-
-func (s *graphService) Run(ctx context.Context) error {
-	if s.recorder != nil {
-		s.recorder.add("run service " + s.name)
-	}
-	if s.runStarted != nil {
-		close(s.runStarted)
-	}
-	if s.runErr != nil {
-		return s.runErr
-	}
-	<-ctx.Done()
-	if s.recorder != nil {
-		s.recorder.add("runner stopped service " + s.name)
-	}
-	return ctx.Err()
-}
-
-func (s *graphService) Stop(context.Context) error {
-	if s.recorder != nil {
-		s.recorder.add("stop service " + s.name)
-	}
-	return s.stopErr
-}
-
-func (s *graphService) Close() error {
-	if s.recorder != nil {
-		s.recorder.add("close service " + s.name)
-	}
-	return s.closeErr
-}
+func (*fakeService) graphDatabase() {}
+func (*fakeService) graphStore()    {}
+func (*fakeService) graphCache()    {}
+func (*fakeService) graphBroker()   {}
+func (*fakeService) graphJobs()     {}
 
 func TestOrderApplicationServices(t *testing.T) {
 	tests := []struct {
@@ -109,82 +57,82 @@ func TestOrderApplicationServices(t *testing.T) {
 		{
 			name: "one service",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "postgres"})
+				registerService(t, app, &fakeService{name: "postgres"})
 			},
 			want: []string{"postgres"},
 		},
 		{
 			name: "independent services preserve registration order",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "redis"})
-				registerGraphService(t, app, &graphService{name: "postgres"})
+				registerService(t, app, &fakeService{name: "redis"})
+				registerService(t, app, &fakeService{name: "postgres"})
 			},
 			want: []string{"redis", "postgres"},
 		},
 		{
 			name: "multiple dependencies precede dependent",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "reminders"},
+				registerService(t, app, &fakeService{name: "reminders"},
 					DependsOn[graphDatabase](),
 					DependsOn[graphCache](),
 					DependsOn[graphBroker](),
 				)
-				registerGraphService(t, app, &graphService{name: "redis"}, As[graphCache]())
-				registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
-				registerGraphService(t, app, &graphService{name: "rabbitmq"}, As[graphBroker]())
+				registerService(t, app, &fakeService{name: "redis"}, As[graphCache]())
+				registerService(t, app, &fakeService{name: "postgres"}, As[graphDatabase]())
+				registerService(t, app, &fakeService{name: "rabbitmq"}, As[graphBroker]())
 			},
 			want: []string{"redis", "postgres", "rabbitmq", "reminders"},
 		},
 		{
-			name: "newly eligible service precedes later waiting services",
+			name: "only the dependency changes places",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "river"}, DependsOn[graphDatabase]())
-				registerGraphService(t, app, &graphService{name: "metrics"})
-				registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
-				registerGraphService(t, app, &graphService{name: "audit"})
+				registerService(t, app, &fakeService{name: "river"}, DependsOn[graphDatabase]())
+				registerService(t, app, &fakeService{name: "metrics"})
+				registerService(t, app, &fakeService{name: "postgres"}, As[graphDatabase]())
+				registerService(t, app, &fakeService{name: "audit"})
 			},
-			want: []string{"metrics", "postgres", "river", "audit"},
+			want: []string{"postgres", "river", "metrics", "audit"},
 		},
 		{
 			name: "transitive dependencies are ordered",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "scheduler"}, DependsOn[graphJobs]())
-				registerGraphService(t, app, &graphService{name: "river"},
+				registerService(t, app, &fakeService{name: "scheduler"}, DependsOn[graphJobs]())
+				registerService(t, app, &fakeService{name: "river"},
 					As[graphJobs](),
 					DependsOn[graphDatabase](),
 				)
-				registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
-				registerGraphService(t, app, &graphService{name: "metrics"})
+				registerService(t, app, &fakeService{name: "postgres"}, As[graphDatabase]())
+				registerService(t, app, &fakeService{name: "metrics"})
 			},
 			want: []string{"postgres", "river", "scheduler", "metrics"},
 		},
 		{
 			name: "diamond dependency visits shared service once",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "notification"},
+				registerService(t, app, &fakeService{name: "notification"},
 					DependsOn[graphCache](),
 					DependsOn[graphJobs](),
 				)
-				registerGraphService(t, app, &graphService{name: "redis"},
+				registerService(t, app, &fakeService{name: "redis"},
 					As[graphCache](),
 					DependsOn[graphDatabase](),
 				)
-				registerGraphService(t, app, &graphService{name: "river"},
+				registerService(t, app, &fakeService{name: "river"},
 					As[graphJobs](),
 					DependsOn[graphDatabase](),
 				)
-				registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
+				registerService(t, app, &fakeService{name: "postgres"}, As[graphDatabase]())
 			},
 			want: []string{"postgres", "redis", "river", "notification"},
 		},
 		{
 			name: "different contracts for one dependency collapse to one edge",
 			register: func(t *testing.T, app *App) {
-				registerGraphService(t, app, &graphService{name: "consumer"},
+				registerService(t, app, &fakeService{name: "consumer"},
 					DependsOn[graphDatabase](),
 					DependsOn[graphStore](),
 				)
-				registerGraphService(t, app, &graphService{name: "postgres"},
+				registerService(t, app, &fakeService{name: "postgres"},
 					As[graphDatabase](),
 					As[graphStore](),
 				)
@@ -200,7 +148,7 @@ func TestOrderApplicationServices(t *testing.T) {
 			if err := app.setup(); err != nil {
 				t.Fatalf("setup() error = %v", err)
 			}
-			got := serviceNames(app.preRegistered)
+			got := serviceNames(app.applicationServices)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("service order = %v, want %v", got, test.want)
 			}
@@ -221,12 +169,12 @@ func TestOrderApplicationServicesRandomDAGs(t *testing.T) {
 			}
 		}
 		fixture := newServiceOrderingFixture(edges, rng.Perm(n))
-		got, err := orderApplicationServices(fixture.services, fixture.dependencies, fixture.registry)
+		got, err := orderApplicationServices(fixture.services, fixture.registry)
 		if err != nil {
 			t.Fatalf("graph %d: orderApplicationServices() error = %v", iteration, err)
 		}
-		if !slices.Equal(got, fixture.want) {
-			t.Fatalf("graph %d: order = %v, want %v", iteration, serviceNames(got), serviceNames(fixture.want))
+		if err := fixture.checkOrder(got); err != nil {
+			t.Fatalf("graph %d: %v", iteration, err)
 		}
 	}
 }
@@ -234,7 +182,7 @@ func TestOrderApplicationServicesRandomDAGs(t *testing.T) {
 func TestApplicationServiceDependencyValidation(t *testing.T) {
 	t.Run("missing dependency", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphService{name: "river"}, DependsOn[graphDatabase]())
+		registerService(t, app, &fakeService{name: "river"}, DependsOn[graphDatabase]())
 
 		err := app.setup()
 		if err == nil || !strings.Contains(err.Error(), `service "river" depends on unregistered provider type`) {
@@ -244,7 +192,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 
 	t.Run("self dependency", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphService{name: "postgres"},
+		registerService(t, app, &fakeService{name: "postgres"},
 			As[graphDatabase](),
 			DependsOn[graphDatabase](),
 		)
@@ -257,10 +205,10 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 
 	t.Run("finalizer cannot depend on non-finalizer", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphFinalizer{graphService: graphService{name: "observability"}},
+		registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability"}},
 			DependsOn[graphDatabase](),
 		)
-		registerGraphService(t, app, &graphService{name: "postgres"}, As[graphDatabase]())
+		registerService(t, app, &fakeService{name: "postgres"}, As[graphDatabase]())
 
 		err := app.setup()
 		if err == nil || !strings.Contains(err.Error(), `finalizer application service "observability" depends on non-finalizer service "postgres"`) {
@@ -270,10 +218,10 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 
 	t.Run("finalizer can depend on finalizer", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphFinalizer{graphService: graphService{name: "audit"}},
+		registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "audit"}},
 			DependsOn[graphDatabase](),
 		)
-		registerGraphService(t, app, &graphFinalizer{graphService: graphService{name: "observability"}},
+		registerService(t, app, &fakeFinalizer{fakeService: fakeService{name: "observability"}},
 			As[graphDatabase](),
 		)
 
@@ -281,18 +229,18 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 			t.Fatalf("setup() error = %v", err)
 		}
 		want := []string{"observability", "audit"}
-		if got := serviceNames(app.preRegistered); !reflect.DeepEqual(got, want) {
+		if got := serviceNames(app.applicationServices); !reflect.DeepEqual(got, want) {
 			t.Fatalf("service order = %v, want %v", got, want)
 		}
 	})
 
 	t.Run("two service cycle", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphService{name: "river"},
+		registerService(t, app, &fakeService{name: "river"},
 			As[graphJobs](),
 			DependsOn[graphDatabase](),
 		)
-		registerGraphService(t, app, &graphService{name: "postgres"},
+		registerService(t, app, &fakeService{name: "postgres"},
 			As[graphDatabase](),
 			DependsOn[graphJobs](),
 		)
@@ -305,15 +253,15 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 
 	t.Run("long cycle", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		registerGraphService(t, app, &graphService{name: "scheduler"},
+		registerService(t, app, &fakeService{name: "scheduler"},
 			As[graphBroker](),
 			DependsOn[graphJobs](),
 		)
-		registerGraphService(t, app, &graphService{name: "river"},
+		registerService(t, app, &fakeService{name: "river"},
 			As[graphJobs](),
 			DependsOn[graphDatabase](),
 		)
-		registerGraphService(t, app, &graphService{name: "postgres"},
+		registerService(t, app, &fakeService{name: "postgres"},
 			As[graphDatabase](),
 			DependsOn[graphBroker](),
 		)
@@ -328,7 +276,7 @@ func TestApplicationServiceDependencyValidation(t *testing.T) {
 func TestDependsOnOptionValidation(t *testing.T) {
 	t.Run("requires interface", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
-		err := app.RegisterService(&graphService{name: "river"}, DependsOn[*graphService]())
+		err := app.RegisterService(&fakeService{name: "river"}, DependsOn[*fakeService]())
 		if err == nil || !strings.Contains(err.Error(), "requires an interface type") {
 			t.Fatalf("RegisterService() error = %v, want interface error", err)
 		}
@@ -337,7 +285,7 @@ func TestDependsOnOptionValidation(t *testing.T) {
 	t.Run("rejects duplicate dependency type", func(t *testing.T) {
 		app := New(Config{Logger: discardLogger()})
 		err := app.RegisterService(
-			&graphService{name: "river"},
+			&fakeService{name: "river"},
 			DependsOn[graphDatabase](),
 			DependsOn[graphDatabase](),
 		)
@@ -348,7 +296,7 @@ func TestDependsOnOptionValidation(t *testing.T) {
 
 	t.Run("rejects registry usage", func(t *testing.T) {
 		registry := NewServiceRegistry()
-		err := registry.Register(&graphService{name: "river"}, DependsOn[graphDatabase]())
+		err := registry.Register(&fakeService{name: "river"}, DependsOn[graphDatabase]())
 		if err == nil || !strings.Contains(err.Error(), "only valid with App.RegisterService") {
 			t.Fatalf("Register() error = %v, want application service error", err)
 		}
@@ -359,20 +307,12 @@ func TestApplicationServiceDependenciesControlShutdownOrder(t *testing.T) {
 	recorder := &eventRecorder{}
 	dependentStarted := make(chan struct{})
 	databaseStarted := make(chan struct{})
-	dependent := &graphService{
-		name:       "river",
-		recorder:   recorder,
-		runStarted: dependentStarted,
-	}
-	database := &graphService{
-		name:       "postgres",
-		recorder:   recorder,
-		runStarted: databaseStarted,
-	}
+	dependent := &fakeService{name: "river", recorder: recorder, run: signalRun(dependentStarted)}
+	database := &fakeService{name: "postgres", recorder: recorder, run: signalRun(databaseStarted)}
 
 	app := New(Config{Logger: discardLogger()})
-	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
-	registerGraphService(t, app, database, As[graphDatabase]())
+	registerService(t, app, dependent, DependsOn[graphDatabase]())
+	registerService(t, app, database, As[graphDatabase]())
 
 	startDone := make(chan error, 1)
 	go func() { startDone <- app.Start(context.Background()) }()
@@ -395,11 +335,11 @@ func TestApplicationServiceDependenciesControlShutdownOrder(t *testing.T) {
 
 func TestApplicationServiceFinalizersRespectDependencyOrder(t *testing.T) {
 	recorder := &eventRecorder{}
-	dependent := &graphFinalizer{graphService: graphService{name: "audit", recorder: recorder}}
-	dependency := &graphFinalizer{graphService: graphService{name: "observability", recorder: recorder}}
+	dependent := &fakeFinalizer{fakeService: fakeService{name: "audit", recorder: recorder}}
+	dependency := &fakeFinalizer{fakeService: fakeService{name: "observability", recorder: recorder}}
 	app := New(Config{Logger: discardLogger()})
-	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
-	registerGraphService(t, app, dependency, As[graphDatabase]())
+	registerService(t, app, dependent, DependsOn[graphDatabase]())
+	registerService(t, app, dependency, As[graphDatabase]())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -416,7 +356,7 @@ func TestApplicationServiceFinalizersRespectDependencyOrder(t *testing.T) {
 func TestApplicationServiceDependencyFailureStillClosesServices(t *testing.T) {
 	recorder := &eventRecorder{}
 	app := New(Config{Logger: discardLogger()})
-	registerGraphService(t, app, &graphService{name: "river", recorder: recorder}, DependsOn[graphDatabase]())
+	registerService(t, app, &fakeService{name: "river", recorder: recorder}, DependsOn[graphDatabase]())
 
 	err := app.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "unregistered provider type") {
@@ -427,16 +367,16 @@ func TestApplicationServiceDependencyFailureStillClosesServices(t *testing.T) {
 
 func TestApplicationServiceDependenciesControlCloseOrderOnStartupFailure(t *testing.T) {
 	recorder := &eventRecorder{}
-	dependent := &graphService{name: "river", recorder: recorder}
-	database := &graphService{name: "postgres", recorder: recorder}
-	var transport *managedTransport
+	dependent := &fakeService{name: "river", recorder: recorder}
+	database := &fakeService{name: "postgres", recorder: recorder}
+	var transport *fakeTransport
 
 	app := New(Config{
 		Logger:     discardLogger(),
 		Transports: []Transport{transport},
 	})
-	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
-	registerGraphService(t, app, database, As[graphDatabase]())
+	registerService(t, app, dependent, DependsOn[graphDatabase]())
+	registerService(t, app, database, As[graphDatabase]())
 
 	err := app.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "transport 0 is nil") {
@@ -447,12 +387,12 @@ func TestApplicationServiceDependenciesControlCloseOrderOnStartupFailure(t *test
 
 func TestApplicationServiceDependenciesControlCloseOrderForCancelledStart(t *testing.T) {
 	recorder := &eventRecorder{}
-	dependent := &graphService{name: "river", recorder: recorder}
-	database := &graphService{name: "postgres", recorder: recorder}
+	dependent := &fakeService{name: "river", recorder: recorder}
+	database := &fakeService{name: "postgres", recorder: recorder}
 
 	app := New(Config{Logger: discardLogger()})
-	registerGraphService(t, app, dependent, DependsOn[graphDatabase]())
-	registerGraphService(t, app, database, As[graphDatabase]())
+	registerService(t, app, dependent, DependsOn[graphDatabase]())
+	registerService(t, app, database, As[graphDatabase]())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -466,8 +406,8 @@ func TestApplicationServiceDependencyCloseErrorsAreAggregated(t *testing.T) {
 	dependentCloseErr := errors.New("river close failed")
 	databaseCloseErr := errors.New("postgres close failed")
 	app := New(Config{Logger: discardLogger()})
-	registerGraphService(t, app, &graphService{name: "river", closeErr: dependentCloseErr}, DependsOn[graphDatabase]())
-	registerGraphService(t, app, &graphService{name: "postgres", closeErr: databaseCloseErr}, As[graphDatabase]())
+	registerService(t, app, &fakeService{name: "river", close: func() error { return dependentCloseErr }}, DependsOn[graphDatabase]())
+	registerService(t, app, &fakeService{name: "postgres", close: func() error { return databaseCloseErr }}, As[graphDatabase]())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -479,7 +419,7 @@ func TestApplicationServiceDependencyCloseErrorsAreAggregated(t *testing.T) {
 	}
 }
 
-func registerGraphService(
+func registerService(
 	t *testing.T,
 	app *App,
 	service Service,
@@ -491,7 +431,7 @@ func registerGraphService(
 	}
 }
 
-func serviceNames(services []Service) []string {
+func serviceNames(services []applicationService) []string {
 	names := make([]string, len(services))
 	for index, service := range services {
 		names[index] = service.Name()

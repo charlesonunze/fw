@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"path"
-	"strings"
 
 	"github.com/charlesonunze/fw/cmd/fw/internal/generator"
 
@@ -19,17 +18,12 @@ func newDecoupleCommand() *cobra.Command {
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			moduleName := args[0]
-
-			if !strings.HasPrefix(cfg.Port, ":") {
-				return fmt.Errorf("--port must start with ':', e.g. :8081")
+			if err := cfg.Check(); err != nil {
+				return err
 			}
-			if cfg.Transport != "http" && cfg.Transport != "grpc" {
-				return fmt.Errorf("--transport must be 'http' or 'grpc'")
-			}
-
-			modPath, err := generator.DetectModulePath(".")
+			modPath, err := projectModulePath()
 			if err != nil {
-				return fmt.Errorf("could not detect Go module path: %w\nAre you in a project root with go.mod?", err)
+				return err
 			}
 			generator.WarnAboutOtherRelease(cmd.ErrOrStderr(), ".")
 

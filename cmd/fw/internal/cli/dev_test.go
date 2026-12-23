@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,13 +31,17 @@ func TestDevPassesArgumentsAfterDashToTheApp(t *testing.T) {
 	record := fakeAir(t)
 	t.Chdir(t.TempDir())
 	writeCLIFile(t, "go.mod", "module example.com/app\n")
-	for _, tt := range []struct{ args, want []string }{
-		{[]string{"dev"}, []string{"-c", ".air.toml"}},
+	for _, tt := range []struct {
+		args, want []string
+		printed    string
+	}{
+		{[]string{"dev"}, []string{"-c", ".air.toml"}, "  create .air.toml\n"},
 		// Without the --, Air would take -port for one of its own flags.
-		{[]string{"dev", "--", "-port", "9000"}, []string{"-c", ".air.toml", "--", "-port", "9000"}},
+		{[]string{"dev", "--", "-port", "9000"}, []string{"-c", ".air.toml", "--", "-port", "9000"}, ""},
 	} {
 		cmd := newRootCommand()
-		cmd.SetOut(io.Discard)
+		var stdout bytes.Buffer
+		cmd.SetOut(&stdout)
 		cmd.SetErr(io.Discard)
 		cmd.SetArgs(tt.args)
 		if err := cmd.Execute(); err != nil {
@@ -48,6 +53,9 @@ func TestDevPassesArgumentsAfterDashToTheApp(t *testing.T) {
 		}
 		if got := strings.Fields(string(recorded)); !slices.Equal(got, tt.want) {
 			t.Errorf("fw %s ran air %q, want %q", strings.Join(tt.args, " "), got, tt.want)
+		}
+		if stdout.String() != tt.printed {
+			t.Errorf("fw %s printed %q, want %q", strings.Join(tt.args, " "), stdout.String(), tt.printed)
 		}
 	}
 }

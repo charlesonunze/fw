@@ -1,7 +1,6 @@
 package generator
 
 import (
-	"fmt"
 	"go/version"
 	"io"
 	"path/filepath"
@@ -23,13 +22,14 @@ func writeDockerFiles(w io.Writer, dir, port string) error {
 	if err != nil {
 		return err
 	}
-	data := dockerData{GoRelease: strings.TrimPrefix(version.Lang("go"+goVersion), "go"), Port: port}
-	fmt.Fprintf(w, "  create Dockerfile\n")
-	if err := writeTemplate(filepath.Join(dir, "Dockerfile"), dockerfileTmpl, data); err != nil {
+	dockerfile, err := render("Dockerfile", dockerfileTmpl, dockerData{
+		GoRelease: strings.TrimPrefix(version.Lang("go"+goVersion), "go"),
+		Port:      port,
+	})
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "  create .dockerignore\n")
-	return writeTemplate(filepath.Join(dir, ".dockerignore"), dockerignore, nil)
+	return createFiles(w, dir, dockerfile, &projectFile{path: ".dockerignore", content: []byte(dockerignore)})
 }
 
 // dockerfileTmpl builds a static binary and runs it as the non-root user of

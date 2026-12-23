@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"go/ast"
 	"go/format"
-	"go/parser"
 	"go/scanner"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,20 +40,17 @@ func All() []fw.Module {
 }
 `
 
-// errAlreadyImported reports a modules file that already imports a module,
-// so there's nothing to add.
-var errAlreadyImported = errors.New("it already imports the module")
-
-// existingModulesFile is the project's modules file, as fw found it.
-type existingModulesFile struct {
-	regular bool // fw reads and updates only a regular file
-	content []byte
-	mode    os.FileMode
-}
+// Why fw doesn't add a module to the modules file, when that needs a message
+// of its own, or none.
+var (
+	errNoModulesFile   = errors.New("the project has no modules file")
+	errAlreadyImported = errors.New("it already imports the module")
+)
 
 // readModulesFile returns the project's modules file, or nil when the project
-// has none.
-func readModulesFile() (*existingModulesFile, error) {
+// has none. One that isn't a regular file, such as a symlink, has no content:
+// fw neither reads nor updates it.
+func readModulesFile() (*projectFile, error) {
 	info, err := os.Lstat(modulesFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -61,45 +58,73 @@ func readModulesFile() (*existingModulesFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect %s: %w", modulesFile, err)
 	}
-	if !info.Mode().IsRegular() {
-		return &existingModulesFile{}, nil
+	file := &projectFile{path: modulesFile, mode: info.Mode()}
+	if file.mode.IsRegular() {
+		if file.content, err = os.ReadFile(modulesFile); err != nil {
+			return nil, fmt.Errorf("read %s: %w", modulesFile, err)
+		}
 	}
-	content, err := os.ReadFile(modulesFile)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", modulesFile, err)
-	}
-	return &existingModulesFile{regular: true, content: content, mode: info.Mode().Perm()}, nil
+	return file, nil
 }
 
 // modulesFileNames returns every name that the modules file fw new writes
 // imports or declares, and every name the project's own modules file uses,
 // apart from its import of the module itself. A module with one of these
-// names couldn't be imported there. A modules file that fw can't read or
-// parse adds no names, because fw won't update it.
-func modulesFileNames(existing *existingModulesFile, importPath string) (map[string]bool, error) {
-	template, err := parser.ParseFile(token.NewFileSet(), modulesFile, modulesFileContent, parser.SkipObjectResolution)
+// names couldn't be imported there. A modules file that doesn't parse adds
+// no names, because fw won't update it.
+func modulesFileNames(existing *projectFile, importPath string) (map[string]bool, error) {
+	template, err := parseGo(modulesFile, []byte(modulesFileContent))
 	if err != nil {
 		return nil, fmt.Errorf("parse the modules.go template: %w", err)
 	}
-	files := []*ast.File{template}
-	if existing != nil && existing.regular {
-		if file, err := parser.ParseFile(token.NewFileSet(), modulesFile, existing.content, parser.SkipObjectResolution); err == nil {
-			files = append(files, file)
-		}
+	files := []*projectFile{template}
+	if file, err := parseGo(modulesFile, existing.content); err == nil {
+		files = append(files, file)
 	}
 	reserved := map[string]bool{}
 	for _, file := range files {
-		for _, spec := range file.Imports {
-			if path, err := strconv.Unquote(spec.Path.Value); err == nil && path == importPath {
-				continue
+		for _, spec := range file.syntax.Imports {
+			if importedPath(spec) != importPath {
+				reserved[importName(spec)] = true
 			}
-			reserved[importName(spec)] = true
 		}
-		for name := range declaredNames(file) {
+		for name := range declaredNames(file.syntax) {
 			reserved[name] = true
 		}
 	}
 	return reserved, nil
+}
+
+// listModule returns the project's modules file with a module added, for the
+// caller to write. The error says why fw can't add it.
+func listModule(importPath, pkg string) (*projectFile, error) {
+	file, err := readModulesFile()
+	switch {
+	case err != nil:
+		return nil, err
+	case file == nil:
+		return nil, errNoModulesFile
+	case !file.mode.IsRegular():
+		return nil, errors.New("it isn't a regular file")
+	}
+	file.content, err = addToModulesFile(file.content, importPath, pkg)
+	return file, err
+}
+
+// printRegistration says how to register a module by hand, when unlisted says
+// why fw didn't add it to the modules file.
+func printRegistration(w io.Writer, importPath, pkg string, unlisted error) {
+	switch {
+	case unlisted == nil || errors.Is(unlisted, errAlreadyImported):
+	case errors.Is(unlisted, errNoModulesFile):
+		fmt.Fprintf(w, "Don't forget to register it in cmd/main.go:\n\n")
+		fmt.Fprintf(w, "  import %q\n\n", importPath)
+		fmt.Fprintf(w, "  app.RegisterModules(\n    %s.New(),\n  )\n\n", pkg)
+	default:
+		fmt.Fprintf(w, "fw couldn't add it to %s, because %v. Add it by hand:\n\n", modulesFile, unlisted)
+		fmt.Fprintf(w, "  import %q\n\n", importPath)
+		fmt.Fprintf(w, "  %s.New(),\n\n", pkg)
+	}
 }
 
 // addToModulesFile imports a module in the modules file and adds the
@@ -107,16 +132,13 @@ func modulesFileNames(existing *existingModulesFile, importPath string) (map[str
 // file stays as it was. It returns errAlreadyImported if the file imports
 // the module already, and otherwise says why it can't find the list.
 func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
-	fileSet := token.NewFileSet()
-	file, err := parser.ParseFile(fileSet, modulesFile, content, parser.ParseComments|parser.SkipObjectResolution)
+	file, err := parseGo(modulesFile, content)
 	if err != nil {
 		return nil, fmt.Errorf("it doesn't parse: %w", err)
 	}
-	offset := fileSet.File(file.Pos()).Offset
-
 	var fwImport *ast.ImportSpec
-	for _, spec := range file.Imports {
-		switch path, _ := strconv.Unquote(spec.Path.Value); path {
+	for _, spec := range file.syntax.Imports {
+		switch importedPath(spec) {
 		case importPath:
 			return nil, errAlreadyImported
 		case fwImportPath:
@@ -126,71 +148,16 @@ func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
 	if fwImport == nil {
 		return nil, fmt.Errorf("it doesn't import %s", fwImportPath)
 	}
-	list, err := moduleList(file, importName(fwImport))
+	list, err := moduleList(file.syntax, importName(fwImport))
 	if err != nil {
 		return nil, err
 	}
 
-	type edit struct {
-		start, end int
-		text       string
-	}
-	var edits []edit
-
-	// The import goes after the last one in fw's import declaration, in a
-	// group of its own when fw's import is the last.
-	quoted := strconv.Quote(importPath)
-	for _, decl := range file.Decls {
-		general, ok := decl.(*ast.GenDecl)
-		if !ok || general.Tok != token.IMPORT || !containsSpec(general, fwImport) {
-			continue
-		}
-		if general.Lparen.IsValid() {
-			text := quoted + "\n"
-			if general.Specs[len(general.Specs)-1] == fwImport {
-				text = "\n" + text
-			}
-			at := offset(general.Rparen)
-			edits = append(edits, edit{at, at, text})
-		} else {
-			spec := string(content[offset(fwImport.Pos()):offset(fwImport.End())])
-			edits = append(edits, edit{
-				offset(general.Pos()), offset(general.End()),
-				"import (\n" + spec + "\n\n" + quoted + "\n)",
-			})
-		}
-	}
-
-	// The module goes on a line of its own after the last element, and after
-	// a line comment that follows that element's comma. A list on one line
-	// becomes one element per line.
-	element := pkg + ".New()"
-	if len(list.Elts) == 0 {
-		at := offset(list.Rbrace)
-		edits = append(edits, edit{at, at, "\n" + element + ",\n"})
-	} else {
-		line := func(pos token.Pos) int { return fileSet.Position(pos).Line }
-		lastElement := list.Elts[len(list.Elts)-1]
-		if line(list.Lbrace) == line(list.Elts[0].Pos()) {
-			at := offset(list.Lbrace) + 1
-			edits = append(edits, edit{at, at, "\n"})
-		}
-		last := offset(lastElement.End())
-		if at, ok := afterComma(content[last:offset(list.Rbrace)]); ok {
-			text := "\n" + element + ","
-			if line(list.Rbrace) == line(lastElement.End()) {
-				text += "\n"
-			}
-			edits = append(edits, edit{last + at, last + at, text})
-		} else {
-			edits = append(edits, edit{last, last, ",\n" + element + ",\n"})
-		}
-	}
-
-	// Apply the edits from the end, so each one's offsets stay valid.
-	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
+	// Go puts imports first, so the edits are in the file's order. Applying
+	// them from the end keeps each one's offsets valid.
+	edits := append([]edit{importEdit(file, fwImport, importPath)}, elementEdits(file, list, pkg+".New()")...)
 	updated := string(content)
-	for _, e := range edits {
+	for _, e := range slices.Backward(edits) {
 		updated = updated[:e.start] + e.text + updated[e.end:]
 	}
 	formatted, err := format.Source([]byte(updated))
@@ -198,6 +165,60 @@ func addToModulesFile(content []byte, importPath, pkg string) ([]byte, error) {
 		return nil, fmt.Errorf("adding the module made it invalid Go: %w", err)
 	}
 	return formatted, nil
+}
+
+// edit replaces the source between two offsets.
+type edit struct {
+	start, end int
+	text       string
+}
+
+// importEdit adds an import after the last one in fw's import declaration,
+// in a group of its own when fw's import is the last.
+func importEdit(file *projectFile, fwImport *ast.ImportSpec, importPath string) edit {
+	var decl *ast.GenDecl
+	for _, each := range file.syntax.Decls {
+		if general, ok := each.(*ast.GenDecl); ok && slices.Contains(general.Specs, ast.Spec(fwImport)) {
+			decl = general
+		}
+	}
+	quoted := strconv.Quote(importPath)
+	if !decl.Lparen.IsValid() {
+		spec := file.text(fwImport.Pos(), fwImport.End())
+		return edit{file.offset(decl.Pos()), file.offset(decl.End()), "import (\n" + spec + "\n\n" + quoted + "\n)"}
+	}
+	text := quoted + "\n"
+	if decl.Specs[len(decl.Specs)-1] == fwImport {
+		text = "\n" + text
+	}
+	end := file.offset(decl.Rparen)
+	return edit{end, end, text}
+}
+
+// elementEdits adds an element to list, on a line of its own after the last
+// one, and after a line comment that follows that one's comma. A list on one
+// line becomes one element per line.
+func elementEdits(file *projectFile, list *ast.CompositeLit, element string) []edit {
+	end := file.offset(list.Rbrace)
+	if len(list.Elts) == 0 {
+		return []edit{{end, end, "\n" + element + ",\n"}}
+	}
+	var edits []edit
+	if file.line(list.Lbrace) == file.line(list.Elts[0].Pos()) {
+		at := file.offset(list.Lbrace) + 1
+		edits = append(edits, edit{at, at, "\n"})
+	}
+	lastElement := list.Elts[len(list.Elts)-1]
+	last := file.offset(lastElement.End())
+	at, ok := afterComma(file.content[last:end])
+	if !ok {
+		return append(edits, edit{last, last, ",\n" + element + ",\n"})
+	}
+	text := "\n" + element + ","
+	if file.line(list.Rbrace) == file.line(lastElement.End()) {
+		text += "\n"
+	}
+	return append(edits, edit{last + at, last + at, text})
 }
 
 // moduleList finds the one []fw.Module literal in the function All.
@@ -216,7 +237,7 @@ func moduleList(file *ast.File, fwName string) (*ast.CompositeLit, error) {
 		})
 	}
 	if len(lists) != 1 {
-		return nil, fmt.Errorf("its function All doesn't build exactly one []fw.Module list")
+		return nil, errors.New("its function All doesn't build exactly one []fw.Module list")
 	}
 	return lists[0], nil
 }
@@ -238,15 +259,6 @@ func isModuleSlice(expression ast.Expr, fwName string) bool {
 	}
 	ident, ok := selector.X.(*ast.Ident)
 	return ok && ident.Name == fwName
-}
-
-func containsSpec(decl *ast.GenDecl, target ast.Spec) bool {
-	for _, spec := range decl.Specs {
-		if spec == target {
-			return true
-		}
-	}
-	return false
 }
 
 // afterComma takes the source between a list's last element and its closing

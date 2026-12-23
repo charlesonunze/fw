@@ -2,106 +2,51 @@ package fw
 
 import (
 	"context"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
-type phaseUserService struct{}
+// The modules below use each other's services through these interfaces.
+// fakeService implements both.
+type (
+	phaseUserProvider interface{ User() }
+	phaseAuthorizer   interface{ Authorize() }
+)
 
-func (*phaseUserService) Name() string                 { return "phase.user" }
-func (*phaseUserService) Health(context.Context) error { return nil }
-func (*phaseUserService) Close() error                 { return nil }
-func (*phaseUserService) User()                        {}
-
-type phaseUserProvider interface {
-	User()
-}
-
-type phaseAuthService struct{}
-
-func (*phaseAuthService) Name() string                 { return "phase.auth" }
-func (*phaseAuthService) Health(context.Context) error { return nil }
-func (*phaseAuthService) Close() error                 { return nil }
-func (*phaseAuthService) Authorize()                   {}
-
-type phaseAuthorizer interface {
-	Authorize()
-}
-
-type phaseTodoService struct{}
-
-func (*phaseTodoService) Name() string                 { return "phase.todo" }
-func (*phaseTodoService) Health(context.Context) error { return nil }
-func (*phaseTodoService) Close() error                 { return nil }
-
-type phaseDatabaseService struct{}
-
-func (*phaseDatabaseService) Name() string                 { return "phase.database" }
-func (*phaseDatabaseService) Health(context.Context) error { return nil }
-func (*phaseDatabaseService) Close() error                 { return nil }
-
-type phaseModule struct {
-	name       string
-	imports    []ModuleName
-	events     *[]string
-	registerFn func(*Deps) error
-	initFn     func(*Deps) error
-}
-
-func (m *phaseModule) Name() ModuleName      { return ModuleName(m.name) }
-func (m *phaseModule) Imports() []ModuleName { return m.imports }
-
-func (m *phaseModule) Register(deps *Deps) error {
-	*m.events = append(*m.events, "register "+m.name)
-	return m.registerFn(deps)
-}
-
-func (m *phaseModule) Init(_ context.Context, deps *Deps) error {
-	*m.events = append(*m.events, "init "+m.name)
-	return m.initFn(deps)
-}
-
-func (*phaseModule) Health(context.Context) error { return nil }
-
-func (m *phaseModule) Close() error {
-	*m.events = append(*m.events, "close "+m.name)
-	return nil
-}
+func (*fakeService) User()      {}
+func (*fakeService) Authorize() {}
 
 func TestModuleRegistrationOrderDoesNotAffectDependencyResolution(t *testing.T) {
-	var events []string
-	todo := &phaseModule{
-		name:    "todo",
-		imports: []ModuleName{"auth"},
-		events:  &events,
-		registerFn: func(deps *Deps) error {
+	recorder := &eventRecorder{}
+	todo := &fakeModule{
+		name:     "todo",
+		imports:  []ModuleName{"auth"},
+		recorder: recorder,
+		register: func(deps *Deps) error {
 			if _, err := GetService[phaseAuthorizer](deps.Services); err != nil {
 				return err
 			}
-			return deps.Services.Register(&phaseTodoService{})
+			return deps.Services.Register(&fakeService{name: "todo"})
 		},
-		initFn: func(*Deps) error { return nil },
 	}
-	auth := &phaseModule{
-		name:    "auth",
-		imports: []ModuleName{"user"},
-		events:  &events,
-		registerFn: func(deps *Deps) error {
+	auth := &fakeModule{
+		name:     "auth",
+		imports:  []ModuleName{"user"},
+		recorder: recorder,
+		register: func(deps *Deps) error {
 			if _, err := GetService[phaseUserProvider](deps.Services); err != nil {
 				return err
 			}
-			return deps.Services.Register(&phaseAuthService{}, As[phaseAuthorizer]())
+			return deps.Services.Register(&fakeService{name: "auth"}, As[phaseAuthorizer]())
 		},
-		initFn: func(*Deps) error { return nil },
 	}
-	user := &phaseModule{
-		name:   "user",
-		events: &events,
-		registerFn: func(deps *Deps) error {
-			return deps.Services.Register(&phaseUserService{}, As[phaseUserProvider]())
+	user := &fakeModule{
+		name:     "user",
+		recorder: recorder,
+		register: func(deps *Deps) error {
+			return deps.Services.Register(&fakeService{name: "user"}, As[phaseUserProvider]())
 		},
-		initFn: func(*Deps) error { return nil },
 	}
 
 	app := New(Config{Logger: discardLogger()})
@@ -117,58 +62,51 @@ func TestModuleRegistrationOrderDoesNotAffectDependencyResolution(t *testing.T) 
 	}
 
 	want := []string{
-		"register user",
-		"register auth",
-		"register todo",
-		"init user",
-		"init auth",
-		"init todo",
+		"register module user",
+		"register module auth",
+		"register module todo",
+		"init module user",
+		"init module auth",
+		"init module todo",
 	}
-	if !reflect.DeepEqual(events, want) {
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("lifecycle events = %v, want %v", events, want)
 	}
 
 	app.closeResources()
-	want = append(want, "close todo", "close auth", "close user")
-	if !reflect.DeepEqual(events, want) {
+	want = append(want, "close module todo", "close module auth", "close module user")
+	if events := recorder.snapshot(); !slices.Equal(events, want) {
 		t.Fatalf("cleanup events = %v, want %v", events, want)
 	}
 }
 
 func TestModuleCannotResolveTransitivelyImportedService(t *testing.T) {
-	var events []string
-	user := &phaseModule{
-		name:   "user",
-		events: &events,
-		registerFn: func(deps *Deps) error {
-			return deps.Services.Register(&phaseUserService{}, As[phaseUserProvider]())
+	user := &fakeModule{
+		name: "user",
+		register: func(deps *Deps) error {
+			return deps.Services.Register(&fakeService{name: "user"}, As[phaseUserProvider]())
 		},
-		initFn: func(*Deps) error { return nil },
 	}
-	auth := &phaseModule{
+	auth := &fakeModule{
 		name:    "auth",
 		imports: []ModuleName{"user"},
-		events:  &events,
-		registerFn: func(deps *Deps) error {
+		register: func(deps *Deps) error {
 			if _, err := GetService[phaseUserProvider](deps.Services); err != nil {
 				return err
 			}
-			return deps.Services.Register(&phaseAuthService{}, As[phaseAuthorizer]())
+			return deps.Services.Register(&fakeService{name: "auth"}, As[phaseAuthorizer]())
 		},
-		initFn: func(*Deps) error { return nil },
 	}
-	todo := &phaseModule{
+	todo := &fakeModule{
 		name:    "todo",
 		imports: []ModuleName{"auth"},
-		events:  &events,
-		registerFn: func(deps *Deps) error {
+		register: func(deps *Deps) error {
 			if _, err := GetService[phaseAuthorizer](deps.Services); err != nil {
 				return err
 			}
 			_, err := GetService[phaseUserProvider](deps.Services)
 			return err
 		},
-		initFn: func(*Deps) error { return nil },
 	}
 
 	app := New(Config{Logger: discardLogger()})
@@ -183,14 +121,13 @@ func TestModuleCannotResolveTransitivelyImportedService(t *testing.T) {
 }
 
 func TestModuleScopeIncludesApplicationAndOwnedServices(t *testing.T) {
-	var events []string
-	database := &phaseDatabaseService{}
-	userService := &phaseUserService{}
-	user := &phaseModule{
-		name:   "user",
-		events: &events,
-		registerFn: func(deps *Deps) error {
-			resolved, err := GetService[*phaseDatabaseService](deps.Services)
+	type ownedService struct{ fakeService }
+	database := &fakeService{name: "database"}
+	userService := &ownedService{fakeService{name: "user"}}
+	user := &fakeModule{
+		name: "user",
+		register: func(deps *Deps) error {
+			resolved, err := GetService[*fakeService](deps.Services)
 			if err != nil {
 				return err
 			}
@@ -199,8 +136,8 @@ func TestModuleScopeIncludesApplicationAndOwnedServices(t *testing.T) {
 			}
 			return deps.Services.Register(userService)
 		},
-		initFn: func(deps *Deps) error {
-			resolved, err := GetService[*phaseUserService](deps.Services)
+		init: func(_ context.Context, deps *Deps) error {
+			resolved, err := GetService[*ownedService](deps.Services)
 			if err != nil {
 				return err
 			}
@@ -212,9 +149,7 @@ func TestModuleScopeIncludesApplicationAndOwnedServices(t *testing.T) {
 	}
 
 	app := New(Config{Logger: discardLogger()})
-	if err := app.RegisterService(database); err != nil {
-		t.Fatalf("RegisterService() error = %v", err)
-	}
+	registerService(t, app, database)
 	app.RegisterModules(user)
 	if err := app.setup(); err != nil {
 		t.Fatalf("setup() error = %v", err)

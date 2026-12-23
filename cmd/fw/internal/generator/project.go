@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,11 +19,10 @@ const (
 )
 
 type projectData struct {
-	ProjectName string
-	ModulePath  string
-	Router      string // chi or gin, for the HTTP transport
-	Transport   string // http or grpc
-	Port        string // the listen address, e.g. ":8080"
+	ModulePath string
+	Router     string // chi or gin, for the HTTP transport
+	Transport  string // http or grpc
+	Port       string // the listen address, e.g. ":8080"
 }
 
 // NewProject scaffolds a runnable project using the selected router adapter.
@@ -39,62 +39,47 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 		return err
 	}
 	if localFWPath != "" {
-		if _, err := validateLocalReplacements(router, localFWPath); err != nil {
+		if err := checkLocalFW(localFWPath, router); err != nil {
 			return err
 		}
 	}
+	const port = "8080"
+	main, err := render(filepath.Join(name, "cmd", "main.go"), projectMainTmpl, projectData{
+		ModulePath: modulePath,
+		Router:     router,
+		Transport:  ModuleTransportHTTP,
+		Port:       ":" + port,
+	})
+	if err != nil {
+		return err
+	}
+	modules := &projectFile{path: filepath.Join(name, modulesFile), content: []byte(modulesFileContent)}
+
 	if err := createGeneratedDir(name); err != nil {
 		return err
 	}
 	defer cleanupGeneratedDir(name, &err)
-
-	data := projectData{
-		ProjectName: name,
-		ModulePath:  modulePath,
-		Router:      router,
-		Transport:   "http",
-		Port:        ":8080",
-	}
-
-	mainPath := filepath.Join(name, "cmd", "main.go")
-	fmt.Fprintf(w, "  create %s\n", mainPath)
-	if err = writeTemplate(mainPath, projectMainTmpl, data); err != nil {
+	if err := createFiles(w, "", main, modules); err != nil {
 		return err
 	}
-	modulesPath := filepath.Join(name, modulesFile)
-	fmt.Fprintf(w, "  create %s\n", modulesPath)
-	if err = writeFileExclusive(modulesPath, []byte(modulesFileContent), 0o644); err != nil {
+	if err := writeDevelopmentFiles(w, name); err != nil {
 		return err
 	}
-	if err = writeDevelopmentFiles(w, name); err != nil {
+	if err := writeRouterMetadata(name, router); err != nil {
 		return err
 	}
-	if err = writeRouterMetadata(name, router); err != nil {
-		return err
-	}
-
 	fmt.Fprintf(w, "  init   go mod\n")
-	if err = runGo(name, "mod", "init", modulePath); err != nil {
+	if err := runGo(name, "mod", "init", modulePath); err != nil {
 		return fmt.Errorf("initialize go module: %w", err)
 	}
-
-	if localFWPath != "" {
-		if err = addLocalReplacements(w, name, router, localFWPath); err != nil {
-			return err
-		}
-	} else if err = pinFWModules(w, name, fwImportPath, adapterModule(router)); err != nil {
+	if err := requireFW(w, name, router, localFWPath); err != nil {
 		return err
 	}
-
 	fmt.Fprintf(w, "  tidy   go mod\n")
-	if err = runGo(name, "mod", "tidy"); err != nil {
+	if err := runGo(name, "mod", "tidy"); err != nil {
 		return fmt.Errorf("tidy go module: %w", err)
 	}
-	exposedPort, err := validatePort(data.Port)
-	if err != nil {
-		return err
-	}
-	if err = writeDockerFiles(w, name, exposedPort); err != nil {
+	if err := writeDockerFiles(w, name, port); err != nil {
 		return err
 	}
 
@@ -103,13 +88,6 @@ func NewProject(w io.Writer, name, modulePath, router, localFWPath string) (err 
 
 	return nil
 }
-
-// The gRPC transport is a module of its own, in this directory of fw's
-// repository.
-const (
-	grpcTransportModule = "github.com/charlesonunze/fw/transport/grpc"
-	grpcTransportDir    = "transport/grpc"
-)
 
 func validateRouter(router string) error {
 	switch router {
@@ -120,38 +98,38 @@ func validateRouter(router string) error {
 	}
 }
 
-func addLocalReplacements(w io.Writer, projectDir, router, localFWPath string) error {
-	absFWPath, err := validateLocalReplacements(router, localFWPath)
-	if err != nil {
-		return err
+// requireFW makes the project in dir require fw and the module that serves
+// it: the router's adapter, or the gRPC transport when router is empty. They
+// come from the checkout at localFWPath if there is one, and otherwise have
+// the CLI's own version.
+func requireFW(w io.Writer, dir, router, localFWPath string) error {
+	if localFWPath != "" {
+		return addLocalReplacements(w, dir, router, localFWPath)
 	}
-	relFWPath, err := relativeReplacementPath(projectDir, absFWPath)
-	if err != nil {
-		return fmt.Errorf("resolve local fw replacement: %w", err)
-	}
-
-	fmt.Fprintf(w, "  edit   go mod (local replacements)\n")
-	args := []string{
-		"mod", "edit",
-		"-require=github.com/charlesonunze/fw@v0.0.0",
-		"-replace=github.com/charlesonunze/fw=" + relFWPath,
-	}
-	// A gRPC module added later builds against the local transport too.
-	grpcPath, err := relativeReplacementPath(projectDir, filepath.Join(absFWPath, grpcTransportDir))
-	if err != nil {
-		return fmt.Errorf("resolve local gRPC transport replacement: %w", err)
-	}
-	args = append(args, "-replace="+grpcTransportModule+"="+grpcPath)
+	server := grpcTransportModule
 	if router != "" {
-		adapterPath, err := relativeReplacementPath(projectDir, filepath.Join(absFWPath, "adapters", router))
-		if err != nil {
-			return fmt.Errorf("resolve local %s adapter replacement: %w", router, err)
-		}
-		args = append(args,
-			"-require="+adapterModule(router)+"@v0.0.0",
-			"-replace="+adapterModule(router)+"="+adapterPath,
-		)
+		server = adapterModule(router)
 	}
+	return pinFWModules(w, dir, fwImportPath, server)
+}
+
+func addLocalReplacements(w io.Writer, projectDir, router, localFWPath string) error {
+	args := []string{"mod", "edit", "-require=" + fwImportPath + "@v0.0.0"}
+	// A gRPC module added later builds against the local transport too.
+	modules := []string{fwImportPath, grpcTransportModule}
+	if router != "" {
+		args = append(args, "-require="+adapterModule(router)+"@v0.0.0")
+		modules = append(modules, adapterModule(router))
+	}
+	for _, module := range modules {
+		dir := filepath.Join(localFWPath, strings.TrimPrefix(module, fwImportPath))
+		path, err := relativeReplacementPath(projectDir, dir)
+		if err != nil {
+			return fmt.Errorf("locate %s from %s: %w", dir, projectDir, err)
+		}
+		args = append(args, "-replace="+module+"="+path)
+	}
+	fmt.Fprintf(w, "  edit   go mod (local replacements)\n")
 	if err := runGo(projectDir, args...); err != nil {
 		return fmt.Errorf("add local module replacements: %w", err)
 	}
@@ -180,23 +158,23 @@ func relativeReplacementPath(projectDir, target string) (string, error) {
 	return filepath.ToSlash(relative), nil
 }
 
-func validateLocalReplacements(router, localFWPath string) (string, error) {
-	absFWPath, err := filepath.Abs(localFWPath)
+// checkLocalFW reports an error unless the checkout at localFWPath has the
+// modules that addLocalReplacements points to.
+func checkLocalFW(localFWPath, router string) error {
+	root, err := filepath.Abs(localFWPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve local fw path: %w", err)
+		return fmt.Errorf("resolve local fw path: %w", err)
 	}
-	if err := checkLocalModule(absFWPath, "fw"); err != nil {
-		return "", err
+	if err := checkLocalModule(root, "fw"); err != nil {
+		return err
 	}
-	if err := checkLocalModule(filepath.Join(absFWPath, grpcTransportDir), "gRPC transport"); err != nil {
-		return "", err
+	if err := checkLocalModule(filepath.Join(root, "transport", "grpc"), "gRPC transport"); err != nil {
+		return err
 	}
-	if router != "" {
-		if err := checkLocalModule(filepath.Join(absFWPath, "adapters", router), router+" adapter"); err != nil {
-			return "", err
-		}
+	if router == "" {
+		return nil
 	}
-	return absFWPath, nil
+	return checkLocalModule(filepath.Join(root, "adapters", router), router+" adapter")
 }
 
 // checkLocalModule reports an error unless dir holds a go.mod, naming the
@@ -204,7 +182,7 @@ func validateLocalReplacements(router, localFWPath string) (string, error) {
 func checkLocalModule(dir, what string) error {
 	info, err := os.Lstat(filepath.Join(dir, "go.mod"))
 	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("go.mod is not a regular file")
+		err = errors.New("go.mod is not a regular file")
 	}
 	if err != nil {
 		return fmt.Errorf("local %s path %q does not contain go.mod: %w", what, dir, err)

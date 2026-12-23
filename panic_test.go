@@ -14,7 +14,7 @@ import (
 var errHookFailed = errors.New("hook failed")
 
 // hookFailure makes one hook, such as "module Init", fail by returning
-// errHookFailed or by panicking. A nil *hookFailure never fails.
+// errHookFailed or by panicking.
 type hookFailure struct {
 	hook  string
 	panic bool
@@ -23,7 +23,7 @@ type hookFailure struct {
 }
 
 func (f *hookFailure) fail(hook string) error {
-	if f == nil || f.hook != hook {
+	if f.hook != hook {
 		return nil
 	}
 	if f.panic {
@@ -33,7 +33,7 @@ func (f *hookFailure) fail(hook string) error {
 }
 
 func (f *hookFailure) run(ctx context.Context, hook string) error {
-	if f != nil && f.hook == hook {
+	if f.hook == hook {
 		select {
 		case <-f.trigger:
 			return f.fail(hook)
@@ -45,98 +45,10 @@ func (f *hookFailure) run(ctx context.Context, hook string) error {
 	return ctx.Err()
 }
 
-type hookModule struct {
-	name    string
-	events  *eventRecorder
-	failure *hookFailure
-}
-
-func (m *hookModule) Name() ModuleName              { return ModuleName(m.name) }
-func (*hookModule) Imports() []ModuleName           { return nil }
-func (*hookModule) Health(context.Context) error    { return nil }
-func (m *hookModule) Run(ctx context.Context) error { return m.failure.run(ctx, "module Run") }
-
-func (m *hookModule) Register(*Deps) error {
-	m.events.add("register module " + m.name)
-	return m.failure.fail("module Register")
-}
-
-func (m *hookModule) Init(context.Context, *Deps) error {
-	m.events.add("init module " + m.name)
-	return m.failure.fail("module Init")
-}
-
-func (m *hookModule) Stop(context.Context) error {
-	m.events.add("stop module " + m.name)
-	return m.failure.fail("module Stop")
-}
-
-func (m *hookModule) Close() error {
-	m.events.add("close module " + m.name)
-	return m.failure.fail("module Close")
-}
-
-type hookService struct {
-	name    string
-	events  *eventRecorder
-	failure *hookFailure
-}
-
-func (s *hookService) Name() string                  { return s.name }
-func (*hookService) Health(context.Context) error    { return nil }
-func (s *hookService) Run(ctx context.Context) error { return s.failure.run(ctx, "service Run") }
-
-func (s *hookService) Stop(context.Context) error {
-	s.events.add("stop service " + s.name)
-	return s.failure.fail("service Stop")
-}
-
-func (s *hookService) Close() error {
-	s.events.add("close service " + s.name)
-	return s.failure.fail("service Close")
-}
-
-type hookFinalizer struct {
-	name    string
-	events  *eventRecorder
-	failure *hookFailure
-}
-
-func (s *hookFinalizer) Name() string               { return s.name }
-func (*hookFinalizer) Health(context.Context) error { return nil }
-
-func (s *hookFinalizer) Finalize(context.Context) error {
-	s.events.add("finalize service " + s.name)
-	return s.failure.fail("finalizer Finalize")
-}
-
-func (s *hookFinalizer) Close() error {
-	s.events.add("close service " + s.name)
-	return s.failure.fail("finalizer Close")
-}
-
-type hookTransport struct {
-	events  *eventRecorder
-	failure *hookFailure
-}
-
-func (*hookTransport) Name() string                    { return "edge" }
-func (t *hookTransport) Run(ctx context.Context) error { return t.failure.run(ctx, "transport Run") }
-
-func (t *hookTransport) Prepare(context.Context, TransportDeps) error {
-	t.events.add("prepare transport")
-	return t.failure.fail("transport Prepare")
-}
-
-func (t *hookTransport) Stop(context.Context) error {
-	t.events.add("stop transport")
-	return t.failure.fail("transport Stop")
-}
-
 type hookScenario struct {
 	events []string
 	err    error
-	logs   []healthLogEntry
+	logs   []logEntry
 }
 
 // runHookScenario starts an app with a module, application services, a
@@ -145,24 +57,45 @@ func runHookScenario(t *testing.T, hook string, panics bool) hookScenario {
 	t.Helper()
 	events := &eventRecorder{}
 	failure := &hookFailure{hook: hook, panic: panics, trigger: make(chan struct{})}
-	logger := &healthTestLogger{}
+	logger := &logRecorder{}
 	app := New(Config{
-		Logger:     slog.New(logger),
-		Transports: []Transport{&hookTransport{events: events, failure: failure}},
+		Logger: slog.New(logger),
+		Transports: []Transport{&fakeTransport{
+			name:     "edge",
+			recorder: events,
+			prepare:  func(context.Context, TransportDeps) error { return failure.fail("transport Prepare") },
+			run:      func(ctx context.Context) error { return failure.run(ctx, "transport Run") },
+			stop:     func(context.Context) error { return failure.fail("transport Stop") },
+		}},
 	})
 	app.RegisterModules(
-		&hookModule{name: "sibling", events: events},
-		&hookModule{name: "victim", events: events, failure: failure},
+		&fakeModule{name: "sibling", recorder: events},
+		&fakeModule{
+			name:     "victim",
+			recorder: events,
+			register: func(*Deps) error { return failure.fail("module Register") },
+			init:     func(context.Context, *Deps) error { return failure.fail("module Init") },
+			run:      func(ctx context.Context) error { return failure.run(ctx, "module Run") },
+			stop:     func(context.Context) error { return failure.fail("module Stop") },
+			close:    func() error { return failure.fail("module Close") },
+		},
 	)
-	for _, service := range []Service{
-		&hookFinalizer{name: "telemetry", events: events, failure: failure},
-		&hookService{name: "cache", events: events},
-		&hookService{name: "database", events: events, failure: failure},
-	} {
-		if err := app.RegisterService(service); err != nil {
-			t.Fatal(err)
-		}
-	}
+	registerService(t, app, &fakeFinalizer{
+		fakeService: fakeService{
+			name:     "telemetry",
+			recorder: events,
+			close:    func() error { return failure.fail("finalizer Close") },
+		},
+		finalize: func(context.Context) error { return failure.fail("finalizer Finalize") },
+	})
+	registerService(t, app, &fakeService{name: "cache", recorder: events})
+	registerService(t, app, &fakeService{
+		name:     "database",
+		recorder: events,
+		run:      func(ctx context.Context) error { return failure.run(ctx, "service Run") },
+		stop:     func(context.Context) error { return failure.fail("service Stop") },
+		close:    func() error { return failure.fail("service Close") },
+	})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -227,7 +160,7 @@ func TestRunnerPanicClosesOtherComponents(t *testing.T) {
 		t.Fatalf("Start() = %v, want a completed shutdown", result.err)
 	}
 	for _, event := range []string{
-		"stop transport",
+		"stop transport edge",
 		"close module victim",
 		"close module sibling",
 		"close service database",
@@ -251,7 +184,7 @@ func TestPanicErrorUnwrapsErrorValues(t *testing.T) {
 	}
 }
 
-func assertRecoveredPanicLogged(t *testing.T, logs []healthLogEntry, hook string, want int) {
+func assertRecoveredPanicLogged(t *testing.T, logs []logEntry, hook string, want int) {
 	t.Helper()
 	kind, method, _ := strings.Cut(hook, " ")
 	if kind == "finalizer" {
@@ -263,23 +196,12 @@ func assertRecoveredPanicLogged(t *testing.T, logs []healthLogEntry, hook string
 			continue
 		}
 		found++
-		attrs := logAttrs(entry.args)
-		if entry.level != "error" || attrs["hook"] != method || attrs[kind] == nil ||
-			!strings.Contains(fmt.Sprint(attrs["stack"]), "panic_test.go") {
+		if entry.level != "error" || entry.attrs["hook"] != method || entry.attrs[kind] == nil ||
+			!strings.Contains(fmt.Sprint(entry.attrs["stack"]), "panic_test.go") {
 			t.Fatalf("recovered panic log = %+v, want level error, hook %s, a %s key and a stack", entry, method, kind)
 		}
 	}
 	if found != want {
 		t.Fatalf("recovered panic logged %d times, want %d", found, want)
 	}
-}
-
-func logAttrs(args []any) map[string]any {
-	attrs := make(map[string]any, len(args)/2)
-	for i := 0; i+1 < len(args); i += 2 {
-		if key, ok := args[i].(string); ok {
-			attrs[key] = args[i+1]
-		}
-	}
-	return attrs
 }
